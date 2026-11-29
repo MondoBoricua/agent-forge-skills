@@ -12,15 +12,26 @@ try:
         sys.exit(0)
 except Exception:
     sys.exit(0)
+# The agent is executing a brief: do not nudge it to delegate again.
+if re.search(r"do not re-delegate|allowed files|raw-checks", prompt, re.IGNORECASE):
+    sys.exit(0)
+# Questions and read-only requests, Spanish and English.
 if re.match(r"^\s*[¿?]?\s*(?:qu[eé]|cu[aá]nt[oa]s?|expl[ií]came|mu[eé]strame|lista|verifica si|mide|por qu[eé]|reinicia|borra|p[aá]sale|resume)\b", prompt, re.IGNORECASE):
     sys.exit(0)
-pat = (r"\b(?:crea|cr[eé]ame|hazme|haz\s+un(?:a)?|escribe|escr[ií]beme|implementa|programa|desarrolla|codea|agrega|a[nñ]ade|agr[eé]gale|m[eé]te(?:le)?|parchea|refactor(?:iza)?|migra|portea|build|compila|write|implement|refactor|migrate|patch|scripted)\b"
-       r"|\barregla\s+el\s+(?:c[oó]digo|script|bug)\b"
+if re.match(r"^\s*(?:what|why|how|did|is|are|does|show|list|explain|review|read|summarize)\b", prompt, re.IGNORECASE):
+    sys.exit(0)
+# A generic verb counts only when a code noun follows within a few words.
+verb = (r"(?:crea|cr[eé]ame|hazme|haz|escribe|escr[ií]beme|agrega|agr[eé]gale|a[nñ]ade|m[eé]te(?:le)?|programa|arregla|cambia"
+        r"|build|write|add|create|make|port|test|testea|script|fix|change|update)")
+noun = (r"(?:functions?|endpoints?|components?|tests?|scripts?|files?|modules?|class(?:es)?|bugs?|features?|hooks?|migrations?"
+        r"|backend|wrapper|plugin|PR"
+        r"|funci[oó]n(?:es)?|componentes?|pruebas?|archivos?|m[oó]dulos?|clases?|funcionalidad(?:es)?|migraci[oó]n(?:es)?|c[oó]digo)")
+pat = (r"\b(?:implementa|desarrolla|codea|parchea|refactor(?:iza)?|migra|portea|compila|implement|refactor|migrate|patch|scripted)\b"
+       r"|\b" + verb + r"\b(?:\W+\w+){0,4}?\W+" + noun + r"\b"
        r"|\bconvierte\b.{0,100}\ba\s+(?:python|bash|zsh|node|swift)\b"
        r"|\b(?:un|una)\s+(?:script|wrapper|hook|backend|funci[oó]n|comando|alias|plugin|cask|workflow)\b"
-       r"|\b(?:PR|pull request|fork|tests?|testea|add\s+(?:a|an|the)|create\s+(?:a|an)|port|wire\s+up|hook\s+up|script|backend|endpoint|feature)\b"
-       r"|\bcambia\s+(?:el|la|los|las)\s+(?:greedy|c[oó]digo|script|hook|backend|endpoint|funci[oó]n|feature)\b")
+       r"|\b(?:pull request|fork|wire\s+up|hook\s+up|backend|endpoint)\b")
 if re.search(pat, prompt, re.IGNORECASE):
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
-        "additionalContext": "delegate-by-default: this prompt appears to request implementation (code, script, patch, hook or backend). Load agent-bridge if needed. Delegate implementation to an available agent in an isolated worktree with a closed brief: objective, allowed and forbidden files, branch and required checks. Coordinate, verify live and synthesize the result. Risky server, authentication or deployment changes need at least two independent reviews. Exceptions: the user explicitly opts out, or the answer is one line without code."}}))
+        "additionalContext": "delegate-by-default: this prompt appears to request implementation (code, script, patch, hook or backend). Load agent-bridge if needed. Delegate implementation to an available agent in an isolated worktree with a closed brief: objective, allowed and forbidden files, branch and required checks. Coordinate, read the raw-checks.txt header, review the diff against the brief, do one live check of the requested behavior and synthesize the result; re-run the full checks only for the reasons in agent-bridge. Risky server, authentication or deployment changes need at least two independent reviews. Exceptions: the user explicitly opts out, or the answer is one line without code. If you are executing a brief, ignore this."}}))
 '

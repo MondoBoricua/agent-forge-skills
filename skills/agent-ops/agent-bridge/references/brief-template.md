@@ -10,8 +10,8 @@ Copy and fill in. Keep the JSON block at the end (or in a dedicated section) as 
 
 ## Mandatory scripts
 
-1. **At the start:** `bridge-whoami --json`: paste the full JSON output into the REPORT or into the executor's evidence section.
-2. **At the close (coordinator):** `bridge-verify --worktree <path> --brief <this-file.md> [--run-checks] --json`: verification is not acceptance.
+1. **At the start:** `bridge-whoami --json`: record `agent_family` and `confidence` in one line of the REPORT, once per session.
+2. **At the close (the layer that owns verification, never the executor):** `bridge-verify --worktree <path> --brief <this-file.md> [--run-checks] --json`: verification is not acceptance. Without `--run-checks` it exits 2 (`unverified`); read its scope, diff and artifact fields, not its verdict.
 
 ### With `bridge-handoff` (phase B)
 
@@ -20,6 +20,7 @@ Coordinator and executor use `--expect-revision` (read `revision` from the JSON)
 ```bash
 # Coordinator
 bridge-handoff new --input brief.json --request-id "<uuid>"
+# only the layer that owns the full checks; intermediate layers stop at submitted
 bridge-handoff status <TASK> --set verified --run-checks --expect-revision N --request-id "<uuid>" --note "..."
 bridge-handoff status <TASK> --set accepted --expect-revision N --request-id "<uuid>" --note "..."
 
@@ -48,7 +49,9 @@ The coordinator copies the `execution_token` from the output of `new` (or `--ret
 ## Commands that must pass
 
 Full checks: run **once** by (executor | coordinator), on the clean final tree, raw output saved to `raw-checks.txt`
-with the command, exit code and `git rev-parse HEAD`. While iterating run only the tests of what you touched. Every other
+with the command, exit code and `git rev-parse HEAD`. Save it outside the worktree (the task folder), or declare it in
+`expected_artifacts` and `allowed_files`; "clean" means `git status --porcelain` shows nothing but declared artifacts.
+While iterating run only the tests of what you touched. Every other
 layer reads that file and re-runs only if the tree changed, the commit does not match, another host is required or the
 code is risky (see SKILL.md, "Run the full required checks once per tree state").
 

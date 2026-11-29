@@ -29,9 +29,11 @@ the current version of the repo. It verifies everything and tells you what it di
 Install or update all the skills from https://github.com/MondoBoricua/agent-forge-skills
 on this machine, in one run, without stopping to ask me anything: when a step has a
 safe default, take it and note it in the final report. If a skill from this repo
-is already installed and differs from the repo, this is an update: back that
-folder up with a timestamp and replace it with the repo version, in every agent
-folder where it is installed. Keep my own agent-bridge/scripts/model-channels.json
+is already installed and differs from the repo, this is an update: move the
+installed folder to ~/.agents/backups/agent-forge-skills/<timestamp>/<agent-root>/<skill>
+(never inside a skills folder) and copy the repo version in its place, in every
+agent folder where it is installed; a skill identical to the repo is left as
+is. Keep my own agent-bridge/scripts/model-channels.json
 if I edited it and save the repo's next to it as model-channels.json.new. Skills
 that are not from this repo are not touched. Clone the repo into a
 temporary folder, read its README.md, and follow the "Agent Install Prompt"
@@ -39,16 +41,18 @@ section exactly, then the "Agent Ops Starter Kit Install Prompt" section
 (skill-find command, operating rules, and the prompt hooks for Claude Code and
 Codex). Detect which agents I use (Claude Code, Codex, Cursor, OpenCode, Gemini
 CLI, Antigravity, ZCode) by checking their binaries and config folders, and
-install only for those. Append the three rule sections from starter-kit/RULES.md
-to the global rules file of EVERY agent you detected (CLAUDE.md, AGENTS.md,
-GEMINI.md, the OpenCode and ZCode AGENTS.md, Cursor rules), creating the file
-when it is missing, and skipping a rule section or hook that is already there
-instead of adding it twice. Never overwrite an existing skill or settings file
+install only for those. Install the marked rules block from starter-kit/RULES.md
+in the global rules file of EVERY agent you detected (CLAUDE.md, AGENTS.md,
+GEMINI.md, the OpenCode and ZCode AGENTS.md, ~/.cursor/rules/agent-forge-rules.mdc),
+creating the file when it is missing: if the block markers are there, replace
+the block only when its version differs; if the three sections are there
+without markers, replace them; otherwise append. Never add the block twice, and
+skip a hook whose command is already present. Never overwrite an existing skill or settings file
 without a timestamped backup, never copy .git or any credentials, and do not send
 my files anywhere. Finish with a list of the skills you installed, the ones you
 updated and the ones that were already current, the rules files and hooks you
-added, the backups, anything you skipped and why, and remind me to run /hooks
-once in Codex if you added hooks there.
+added or updated, the backups, anything you skipped and why, and remind me to
+run /hooks once in Codex if you added or updated a hook script there.
 ```
 
 Add this sentence at the end if you also want the agents to run without
@@ -62,8 +66,11 @@ Instala o actualiza todas las skills de https://github.com/MondoBoricua/agent-fo
 en esta máquina, de un tirón y sin pararte a preguntarme nada: si un paso tiene
 una opción segura por defecto, tómala y anótala en el reporte final. Si una skill
 de este repo ya está instalada y es distinta a la del repo, esto es una
-actualización: hazle backup con fecha a esa carpeta y reemplázala por la versión
-del repo, en todas las carpetas de agentes donde esté. Conserva mi
+actualización: mueve la carpeta instalada a
+~/.agents/backups/agent-forge-skills/<fecha>/<raíz-del-agente>/<skill> (nunca
+dentro de una carpeta de skills) y copia en su lugar la versión del repo, en
+todas las carpetas de agentes donde esté; una skill idéntica a la del repo se
+deja como está. Conserva mi
 agent-bridge/scripts/model-channels.json si lo edité y guarda el del repo al lado
 como model-channels.json.new. Las skills que no son de este repo no se tocan. Clona el
 repo en una carpeta temporal, lee su README.md y sigue al pie de la letra la
@@ -71,16 +78,20 @@ sección "Agent Install Prompt" y después la sección "Agent Ops Starter Kit
 Install Prompt" (comando skill-find, reglas de operación y los hooks de prompt
 para Claude Code y Codex). Detecta qué agentes uso (Claude Code, Codex, Cursor,
 OpenCode, Gemini CLI, Antigravity, ZCode) mirando sus binarios y carpetas de
-configuración, e instala solo para esos. Añade las tres secciones de reglas de
-starter-kit/RULES.md al archivo de reglas global de TODOS los agentes que
+configuración, e instala solo para esos. Instala el bloque marcado de reglas de
+starter-kit/RULES.md en el archivo de reglas global de TODOS los agentes que
 detectes (CLAUDE.md, AGENTS.md, GEMINI.md, el AGENTS.md de OpenCode y de ZCode,
-reglas de Cursor), creando el archivo si no existe y saltando la sección de
-reglas o el hook que ya esté puesto en vez de duplicarlo. Nunca sobrescribas una
+~/.cursor/rules/agent-forge-rules.mdc), creando el archivo si no existe: si
+están los marcadores del bloque, reemplaza el bloque solo cuando su versión sea
+distinta; si están las tres secciones sin marcadores, reemplázalas; si no,
+añádelo al final. Nunca pongas el bloque dos veces, y salta el hook cuyo comando
+ya esté puesto. Nunca sobrescribas una
 skill ni un archivo de configuración existente sin backup con fecha, nunca
 copies .git ni credenciales, y no envíes mis archivos a ningún sitio. Termina
 con la lista de skills que instalaste, las que actualizaste y las que ya estaban
-al día, los archivos de reglas y hooks que añadiste, los backups, lo que saltaste
-y por qué, y recuérdame correr /hooks una vez en Codex si pusiste hooks ahí.
+al día, los archivos de reglas y hooks que añadiste o actualizaste, los backups,
+lo que saltaste y por qué, y recuérdame correr /hooks una vez en Codex si
+añadiste o actualizaste algún script de hook ahí.
 ```
 
 Si además quieres que los agentes corran sin pedir permisos (la
@@ -223,7 +234,18 @@ Steps:
    read directly by Codex, OpenCode, Cursor, and Gemini CLI. Also create
    `~/.claude/skills` if you use Claude Code (it does not read `~/.agents`).
 2. Clone or download the repository into a temporary directory.
-3. Copy these folders into `~/.agents/skills/`:
+3. Update rule: a skill from this repository that is already installed and
+   differs is updated. Move the installed folder to
+   `~/.agents/backups/agent-forge-skills/<timestamp>/<agent-root>/<skill>`
+   (never inside a skills directory, or the backup becomes a second
+   discoverable skill), then copy the repository version. Keep an edited
+   `agent-bridge/scripts/model-channels.json` and save the repository's as
+   `model-channels.json.new`. Never touch skills that do not come from this
+   repository.
+4. Install these folders into `~/.agents/skills/`. For each folder: if it is
+   absent, copy it; if it is identical (`diff -rq`, ignoring `__pycache__` and
+   `*.new`), leave it and report "current"; if it differs, apply the update
+   rule. Never `cp -R` over an existing folder:
    - `skills/productivity/agent-handoff`
    - `skills/productivity/challenge-plan`
    - `skills/productivity/diagnose`
@@ -240,35 +262,35 @@ Steps:
    - `skills/agent-ops/verify-first`
    - `skills/agent-ops/shell-quirks`
    - `skills/agent-ops/agent-bridge`
-4. For Claude Code, copy each folder into `~/.claude/skills/<skill-name>` (real
-   copies, not symlinks — Claude's docs do not guarantee symlink discovery).
-   Claude does not read `~/.agents/skills`.
-5. Codex, OpenCode, Cursor, and Gemini CLI read `~/.agents/skills` directly, so
+5. For Claude Code, install each folder into `~/.claude/skills/<skill-name>`
+   with the same per-folder rule (real copies, not symlinks — Claude's docs do
+   not guarantee symlink discovery). Claude does not read `~/.agents/skills`.
+6. Codex, OpenCode, Cursor, and Gemini CLI read `~/.agents/skills` directly, so
    no further action is needed for them. Only if the user specifically uses
-   Antigravity, copy the wanted skills into `~/.gemini/config/skills` (IDE,
-   usually a curated subset) and/or `~/.gemini/antigravity-cli/skills` (CLI).
-6. If a skill from this repository is already installed and differs, update it:
-   make a timestamped backup of the installed folder, then replace it with the
-   repository version. Keep an edited `agent-bridge/scripts/model-channels.json`
-   and save the repository's as `model-channels.json.new`. Never touch skills
-   that do not come from this repository.
+   Antigravity, install the wanted skills into `~/.gemini/config/skills` (IDE,
+   usually a curated subset) and/or `~/.gemini/antigravity-cli/skills` (CLI),
+   with the same per-folder rule.
 7. Do not copy `.git`, logs, dumps, datasets, reports, exports, environment
    files, secrets, tokens, credentials, hashes, or potfiles.
 8. If one destination is not used on this machine, skip it and say why.
-9. Append the three rule sections from `starter-kit/RULES.md` (verify before
-   asserting, delegate by default, search for a skill first) to the global
-   rules file of EVERY agent I use, one file per agent:
-   `~/.claude/CLAUDE.md` (Claude Code), `~/.codex/AGENTS.md` (Codex),
+9. Install the marked block from `starter-kit/RULES.md` (from
+   `<!-- agent-forge-rules:start v... -->` to `<!-- agent-forge-rules:end -->`,
+   markers included: verify before asserting, delegate by default, search for a
+   skill first) in the global rules file of EVERY agent I use, one file per
+   agent: `~/.claude/CLAUDE.md` (Claude Code), `~/.codex/AGENTS.md` (Codex),
    `~/.gemini/GEMINI.md` (Gemini CLI / Antigravity), `~/.config/opencode/AGENTS.md`
-   (OpenCode), `~/.zcode/AGENTS.md` (ZCode), `~/.cursor/rules/` (Cursor, as a
-   `.mdc` with `alwaysApply: true`). Create the file if it does not exist. Back
-   up the file first and merge; never replace it or remove existing rules. Skip
-   a section that is already there. Skill syncs do not carry these files, so
-   repeat this step on every machine.
+   (OpenCode), `~/.zcode/AGENTS.md` (ZCode), and for Cursor exactly
+   `~/.cursor/rules/agent-forge-rules.mdc` (with `alwaysApply: true`). Per file:
+   if the markers exist, replace the block when the version differs and leave
+   it when it matches; if the three headings exist without markers, replace
+   those sections with the marked block; otherwise append. Create the file if
+   it does not exist. Back up the file before editing it; never replace it or
+   remove other rules. Skill syncs do not carry these files, so repeat this
+   step on every machine.
 10. Verify each installed skill has a `SKILL.md` file and that
     `~/.agents/skills/verify-first/SKILL.md`, the path the rules point to, exists.
-11. Report the installed paths, symlink targets, the rules files you edited with
-    their backups, and any skipped existing skills.
+11. Report the installed, updated and already-current skills, the rules files
+    you edited with their backups, and anything you skipped and why.
 ```
 
 ## Agent Ops Starter Kit Install Prompt
@@ -287,41 +309,63 @@ report every command you ran with its output.
 1. Clone or download the repository into a temporary directory.
 2. Create `~/.agents/skills`, `~/.agents/skills-library`, `~/.local/bin` and
    `~/.claude/hooks` if they do not exist.
-3. Copy `skills/agent-ops/skill-library`, `skills/agent-ops/verify-first`,
-   `skills/agent-ops/shell-quirks` and `skills/agent-ops/agent-bridge` into
-   `~/.agents/skills/`. If I use Claude Code, also copy them into
-   `~/.claude/skills/` as real folders (Claude does not read `~/.agents`).
-   If one is already installed and differs, update it: timestamped backup of
-   the installed folder, then replace it with the repository version (keep an
-   edited `agent-bridge/scripts/model-channels.json`, save the repository's as
-   `model-channels.json.new`).
+3. Update rule: a skill from this repository that is already installed and
+   differs is updated. Move the installed folder to
+   `~/.agents/backups/agent-forge-skills/<timestamp>/<agent-root>/<skill>`
+   (never inside a skills directory, or the backup becomes a second
+   discoverable skill), then copy the repository version (keep an edited
+   `agent-bridge/scripts/model-channels.json`, save the repository's as
+   `model-channels.json.new`). Then install `skills/agent-ops/skill-library`,
+   `skills/agent-ops/verify-first`, `skills/agent-ops/shell-quirks` and
+   `skills/agent-ops/agent-bridge` into `~/.agents/skills/`, and into
+   `~/.claude/skills/` as real folders if I use Claude Code (Claude does not
+   read `~/.agents`). For each folder: if it is absent, copy it; if it is
+   identical (`diff -rq`, ignoring `__pycache__` and `*.new`), leave it and
+   report "current"; if it differs, apply the update rule. Never `cp -R` over
+   an existing folder.
 4. Make `~/.agents/skills/skill-library/scripts/skill-find` executable and
-   symlink it to `~/.local/bin/skill-find`. If a different `skill-find` already
-   exists there, stop and ask. Make sure `~/.local/bin` is on my PATH in my
-   shell's startup file; show me the line you add. Optionally symlink
-   `bridge-whoami`, `bridge-verify`, `bridge-handoff`, `bridge-models` and
-   `agent-usage` from `~/.agents/skills/agent-bridge/scripts/` the same way.
+   symlink it to `~/.local/bin/skill-find`. If the link already points there,
+   leave it; if another `skill-find` exists, do not replace it, report it and
+   continue. Create a symlink only when the name is absent or already a symlink
+   into `~/.agents/skills` (`ln -sfn`). Add the PATH line to my shell's startup
+   file only if `~/.local/bin` is not already there; show me the line you add.
+   Optionally symlink `bridge-whoami`, `bridge-verify`, `bridge-handoff`,
+   `bridge-models`, `agent-usage` and `claude-auto` from
+   `~/.agents/skills/agent-bridge/scripts/` the same way.
 5. If I use Claude Code: copy the three hooks from `starter-kit/hooks/` into
-   `~/.claude/hooks/`, make them executable, back up `~/.claude/settings.json`,
-   and merge the `UserPromptSubmit` hooks entry shown in starter-kit/README.md
-   into it. Merge, never replace the file; keep every existing hook and setting.
-   If I use Codex CLI: also create or merge `~/.codex/hooks.json` with the same
-   three commands under `UserPromptSubmit` (exact JSON in starter-kit/README.md,
-   section "Codex CLI") and tell me to run `/hooks` once in the Codex TUI to
-   trust them, because Codex skips untrusted hooks silently.
-6. Append the three rule sections from `starter-kit/RULES.md` to the global
-   rules file of every agent I use, one per agent: `~/.claude/CLAUDE.md`,
-   `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.config/opencode/AGENTS.md`,
-   `~/.zcode/AGENTS.md`, `~/.cursor/rules/*.mdc`. Create missing files, back
-   up and merge existing ones. Adapt the paths only if my skills live somewhere
-   else.
+   `~/.claude/hooks/` (replace one only when it differs), make them executable,
+   back up `~/.claude/settings.json`, and merge the `UserPromptSubmit` hooks
+   entry shown in starter-kit/README.md into it. Merge, never replace the file;
+   keep every existing hook and setting, and skip an entry whose command is
+   already present. If I use Codex CLI: also create or merge
+   `~/.codex/hooks.json` with the same three commands under `UserPromptSubmit`
+   (exact JSON in starter-kit/README.md, section "Codex CLI"), skipping commands
+   already present. If any hook script was added or updated, tell me to run
+   `/hooks` once in the Codex TUI to trust it, because Codex skips untrusted
+   hooks silently.
+6. Install the marked block from `starter-kit/RULES.md` (from
+   `<!-- agent-forge-rules:start v... -->` to `<!-- agent-forge-rules:end -->`,
+   markers included) in the global rules file of every agent I use, one per
+   agent: `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`,
+   `~/.config/opencode/AGENTS.md`, `~/.zcode/AGENTS.md`, and for Cursor exactly
+   `~/.cursor/rules/agent-forge-rules.mdc` (with `alwaysApply: true`). Per file:
+   if the markers exist, replace the block when the version differs and leave
+   the file untouched when it matches (for example when the Agent Install
+   Prompt already ran: do not append again); if the three headings exist
+   without markers, replace those sections with the marked block; otherwise
+   append. Create missing files; back up a file before editing it. Adapt the
+   paths only if my skills live somewhere else.
 7. Verify: run `skill-find "docker compose"`; pipe the three sample prompts from
    starter-kit/README.md section 4 through each hook and show the JSON they
-   print; run `node --test ./*.test.mjs` and `python3 bridge-models.test.py`
-   inside `~/.agents/skills/agent-bridge/scripts/` (Node 20+, Python 3). Report anything that
-   failed instead of working around it.
-8. Report the installed paths, the symlinks you created, the backup locations
-   and anything you skipped and why. Do not copy `.git`, logs, credentials or
+   print. Run the Bridge test suites once, in the temporary clone
+   (`skills/agent-ops/agent-bridge/scripts/`: `node --test ./*.test.mjs` and
+   `python3 bridge-models.test.py`), not in the installed folder, so no
+   `__pycache__` appears there, and only if agent-bridge was installed or
+   changed in this run; skip them when it was already current. Node 20–22; on
+   24+ one known filesystem-mock test fails: report it, do not fix. Report
+   anything that failed instead of working around it.
+8. Report the installed, updated and already-current skills, the symlinks you
+   created, the backup locations and anything you skipped and why. Do not copy `.git`, logs, credentials or
    tokens, and do not send any of my files anywhere.
 ```
 
@@ -625,14 +669,17 @@ skills/
         brief-template.md
         handoff-contract.md
         zcode-epipe.md
+        zcode-install.md
       scripts/
         bridge-whoami, bridge-verify, bridge-handoff (+ modules and tests)
         agent-usage
         bridge-models (+ model-channels.json example map, tests and fixtures)
         claude-auto
+        ai, tm
 starter-kit/
   README.md
   RULES.md
+  YOLO.md
   hooks/
     verify-first-nudge.sh
     agent-delegate-nudge.sh

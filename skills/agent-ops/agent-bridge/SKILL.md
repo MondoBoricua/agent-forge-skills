@@ -10,7 +10,8 @@ description: >-
 
 Choose the channel that reaches the intended agent and preserves the context the task needs.
 Read `verify-first` before reporting success or accepting another agent's findings. A delegated
-result is a hypothesis until the receiving coordinator verifies it.
+result is a hypothesis until the receiving coordinator verifies it (for test runs see "once per
+tree state").
 
 ## Choose a channel
 
@@ -30,7 +31,7 @@ not prove that an unrelated CLI or remote session is absent.
 Use a current economical model family for implementation, tests, bulk searches, and first-pass
 reviews. Reserve stronger models for consequential design, production, authentication,
 deployment, and difficult debugging decisions. Check the live catalog before pinning an ID;
-examples include `gpt-6.1-sol`, `grok-4.7-medium-fast`, and `gemini-3.8-flash-low`.
+examples include `gpt-6.2-sol`, `composer-2.5`, and `gemini-4-hydrogen-medium`.
 These examples are not a current availability or pricing guarantee.
 
 When acting as the stronger coordinator, plan, divide ownership, write closed briefs, evaluate
@@ -41,15 +42,19 @@ An executor follows its assigned scope and does not take over root coordination.
 ### Selection policy
 
 No agent or model should be a permanent favorite; explicit user preferences take precedence,
-accompanied by a warning if the chosen route has constraints. Before selecting, measure quota
-(`agent-usage`), check the repository delegation log, and apply the task-class table below. The
-bundled `scripts/bridge-models select` helper automates this ranking (see "Shared benchmark and
-model selection"):
+accompanied by a warning if the chosen route has constraints. Measure quota once, at the root:
+`agent-usage --json > usage.json`, then `bridge-models select ... --usage usage.json` (without
+`--usage`, `select` calls `agent-usage --json` itself, so running both measures twice). Put the
+file path in the brief; lower layers reuse it and re-measure only after a `quota reached` error
+or when the file is older than 30 minutes. Then check the repository delegation log and apply the
+task-class table below. The bundled `scripts/bridge-models select` helper automates this ranking
+(see "Shared benchmark and model selection"):
 
 ```bash
-bridge-models select --class intermediate --host <host>
+agent-usage --json > usage.json   # once, at the root
+bridge-models select --class intermediate --host <host> --usage usage.json
 bridge-models select --class review --host <host> --executor codex --usage usage.json
-bridge-models select --class intermediate --host <host> --prefer cursor:<model>
+bridge-models select --class intermediate --host <host> --usage usage.json --prefer cursor:<model>
 ```
 
 | Task class | Selection guideline |
@@ -66,19 +71,27 @@ individual channels and tmux sessions.
 
 ## Isolate and close the brief
 
+Keep the process proportional. A task under about 15 minutes, or one that touches one file, is
+done directly or with a prompt-only brief (objective, allowed files, one check): skip
+`bridge-handoff`, the JSON contract, and cross-review. Use the full contract when work spans
+sessions, hosts, parallel executors, or risky code.
+
 - Assign one worktree per executor: `git worktree add ../app-worker -b task/worker`.
 - Prohibit commits to the production branch. The coordinator reviews the diff and the test
   evidence, and integrates.
 - Run the full required checks once per tree state; no layer repeats a run it can read:
   - While iterating, an executor or sub-executor runs only the tests of what it touched.
   - The full checks run once, by whoever produced the final tree of the delivery, with the tree
-    clean. Save the raw output beside the report as `raw-checks.txt`, headed by the command, the
-    exit code, and `git rev-parse HEAD`.
+    clean. Save the raw output as `raw-checks.txt`, headed by the command, the exit code, and
+    `git rev-parse HEAD`. Save it outside the worktree (the task folder), or declare it in
+    `expected_artifacts` and `allowed_files`; a copy left undeclared inside the worktree makes
+    `git status --porcelain` non-empty and defeats the clean-tree test.
   - The layer above checks that file instead of re-running, and reads only its header
     (`head -n 5`), never the whole output: a large log read in full costs the same context as
     running the suite again. Only on a failed exit code read more, and then the tail
     (`tail -n 40`) or a `grep` for the failing test. When `git rev-parse HEAD` matches the
-    recorded commit and `git status --porcelain` is empty, the run counts. Spend the effort on
+    recorded commit and the tree is clean (`git status --porcelain` shows nothing but declared
+    artifacts), the run counts. Spend the effort on
     what a test run does not show: the diff against the brief and one live check of the
     requested behavior.
   - Re-run the full checks only when the tree changed after the recorded run (a non-fast-forward
@@ -87,9 +100,11 @@ individual channels and tmux sessions.
     authentication, deploy path) that warrants an independent run. State which reason applied.
   - Never repeat a passing run on an unchanged tree "to be sure". Name a flaky test and report
     it; do not loop the suite.
-  - `bridge-verify` and `bridge-handoff ... --run-checks` always execute the checks. Pass
-    `--run-checks` only when a re-run reason applies; scope, diff, and artifact evidence is
-    collected without it.
+  - `bridge-verify --run-checks` and `bridge-handoff ... --run-checks` always execute the checks.
+    The layer that owns the full checks is the one that runs `--set verified --run-checks`, and
+    that run IS the recorded run. Intermediate layers stop at `submitted`, pass `raw-checks.txt`
+    up, and do not call `--set verified`. Plain `bridge-verify` without `--run-checks` exits 2
+    (`unverified`, `checks_not_run`), so read its scope, diff, and artifact fields, not its verdict.
   - Name the owner in the brief ("full checks: run once by <role>, saved to raw-checks.txt").
 - Run tasks in parallel only when allowed-file lists are disjoint and neither needs the other's
   output. Worktrees prevent interference during execution, not merge conflicts.
@@ -98,8 +113,9 @@ individual channels and tmux sessions.
   questions, and the coordinator's live validation expectation.
 - Identify existing uncommitted changes so an executor does not overwrite them. Include concrete
   code findings that avoid repeating research. Put durable context in the repository.
-- Explicitly require `bridge-whoami`, `bridge-verify`, and `verify-first`; do not assume an agent
-  will infer the relevant skills from a catalog.
+- Explicitly require `bridge-whoami` and `verify-first`; do not assume an agent will infer the
+  relevant skills from a catalog. `bridge-verify` belongs to the layer that owns verification:
+  an executor does not run it (before `done` it always reports `unverified`).
 
 Append this instruction to each brief:
 
@@ -154,6 +170,7 @@ identifiers at runtime rather than copying identifiers from another session.
 bridge-handoff new --input brief.json --request-id "$(uuidgen)"
 bridge-handoff status "$TASK" --set running --expect-revision 1 --request-id "$(uuidgen)" --note "Started"
 bridge-handoff done "$TASK" --result ./REPORT.md --expect-revision 2 --request-id "$(uuidgen)" --note "Submitted"
+# only the layer that owns the full checks
 bridge-handoff status "$TASK" --set verified --run-checks --expect-revision 3 --request-id "$(uuidgen)" --note "Checks collected"
 bridge-handoff status "$TASK" --set accepted --expect-revision 4 --request-id "$(uuidgen)" --note "Accepted"
 ```
@@ -190,12 +207,12 @@ A fresh agent needs the complete closed brief in its prompt or an accessible bri
 Inspect installed CLI documentation and permissions before invoking these examples.
 
 ```bash
-codex exec --skip-git-repo-check -C "$TASK_DIR" -m gpt-6.1-sol \
+codex exec --skip-git-repo-check -C "$TASK_DIR" -m gpt-6.2-sol \
   -c model_reasoning_effort=medium -o "$TASK_DIR/final-message.md" - < "$TASK_DIR/brief.md"
 cursor-agent -p --mode ask --output-format text "Read-only question"
 cursor-agent -p --trust --force --output-format stream-json --stream-partial-output \
-  --model grok-4.7-medium-fast "$(cat "$TASK_DIR/brief.md")"
-agy --model gemini-3.8-flash-low -p="$(cat "$TASK_DIR/brief.md")"
+  --model composer-2.5 "$(cat "$TASK_DIR/brief.md")"
+agy --model gemini-4-hydrogen-medium -p="$(cat "$TASK_DIR/brief.md")"
 ```
 
 `--force` and other permission-bypass flags grant broad capabilities. Use only within the
@@ -212,6 +229,9 @@ Keep the shell session until the process exits, collect its exit code and report
 user proactively. Use bounded waits and progress updates. Streamed JSON exposes progress;
 text output may remain buffered. A reconnect message does not prove a job is still progressing.
 Before retrying, inspect processes and artifacts to avoid duplicate work.
+
+- Redirect headless output to a file in the task folder and poll it with `tail -n 5` or `wc -l`;
+  never read a stream or transcript whole. Read the report file, not stdout.
 
 Cursor resumes must use the directory where the chat was created:
 `cursor-agent --resume <session-id>`. For a long task, record the directory and session ID in a
@@ -378,8 +398,10 @@ When delegating tasks to agents hosted on a phone (such as Termux) or a handheld
 ## Independent cross-review and escalation
 
 For destructive, server, authentication, or deployment code, obtain at least two independent
-reviews before integration. Each reviewer gets an isolated folder containing the same neutral
-brief and code, without the other reviewers' findings in the first round.
+reviews before integration. The review is ordered once, by the root coordinator, on the
+integrated diff; executors do not order reviews of partial work. Each reviewer gets an isolated
+folder containing the same neutral brief and code, without the other reviewers' findings in the
+first round.
 
 1. Collect findings with file:line, reproduction, impact, and proposed fix.
 2. Reproduce findings locally; agreement between agents is not proof.
@@ -474,8 +496,10 @@ a route. Do not infer a user's quota or prices from another installation's examp
 | Unknown | Diagnose and deliver partial evidence; no destructive automatic recovery |
 
 Do not end the coordinating turn with an authorized job uncollected unless the user asks.
-For external CLIs use a persistent shell session and bounded waits. Read the final report, exit
-status, diff, and required check results; verify the actual flow before acceptance.
+For external CLIs use a persistent shell session and bounded waits. Collection is bounded: read
+the report's summary and its "not verified" section, the exit status, `git diff --stat` plus the
+hunks of allowed files, and the header of `raw-checks.txt`. The one live check of the requested
+behavior is done by the root coordinator; intermediate layers do it only if the brief assigns it.
 
 ## Included helpers
 

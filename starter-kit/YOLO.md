@@ -55,8 +55,9 @@ Aliases only cover the interactive commands. Headless calls in briefs are explic
 ## 2. `ai` and `tm`
 
 ```bash
-install -m 755 skills/agent-ops/agent-bridge/scripts/ai ~/.local/bin/ai
-install -m 755 skills/agent-ops/agent-bridge/scripts/tm ~/.local/bin/tm
+# symlinks into the installed skill, so they update with it
+ln -sfn "$HOME/.agents/skills/agent-bridge/scripts/ai" "$HOME/.local/bin/ai"
+ln -sfn "$HOME/.agents/skills/agent-bridge/scripts/tm" "$HOME/.local/bin/tm"
 ai status        # versions, flags and auth per agent (no secrets)
 ai codex         # tmux session "<folder>-codex" in YOLO; Ctrl+b d to detach
 ai safe codex    # same agent, normal permissions
@@ -75,9 +76,11 @@ machine. Clone the repo into a temporary folder and read starter-kit/YOLO.md. Th
 which agent CLIs I have (claude, codex, agy, cursor-agent, opencode, copilot, zcode, dsh) and
 which shells I use (zsh, fish, bash); (2) add the aliases from YOLO.md for the agents I have to
 my shell startup files, keeping a -safe variant for each, backing up every file first and never
-duplicating an alias that already exists; (3) install scripts/ai, scripts/tm and
-scripts/claude-auto from skills/agent-ops/agent-bridge/scripts/ into ~/.local/bin, make them
-executable, and make sure ~/.local/bin is on my PATH in each shell (show me the line you add);
+duplicating an alias that already exists; (3) symlink ai, tm and claude-auto from
+~/.agents/skills/agent-bridge/scripts/ into ~/.local/bin (`ln -sfn`, only when the name is absent
+or already a symlink into ~/.agents/skills; install the agent-bridge skill there first if it is
+missing), so they update with the skill, and add ~/.local/bin to the PATH of each shell only if
+it is not already in its startup file (show me the line you add);
 (4) check that tmux, fzf and python3 are installed and tell me what to install if not;
 (5) verify with `ai status`, `ai plan codex` and `tm --list` in a new shell of each kind, and
 show me the output. Do not send my files anywhere and do not log in to any agent for me.

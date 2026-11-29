@@ -116,7 +116,7 @@ Malformed tokens → exit **3** `token_invalid`; wrong hash → exit **1** `toke
 | `assigned|running|blocked` → `interrupted|failed` | E or C | `interrupted` requires `--class` |
 | `assigned|running|blocked` → `cancelled` | C | |
 | `running|blocked` → `submitted` | E | `done` |
-| `submitted` → `verified` | C or V | `--run-checks` + `bridge-verify` |
+| `submitted` → `verified` | C or V | `--run-checks` + `bridge-verify` (only the layer that owns the full checks) |
 | `verified` → `accepted` | C | explicit note |
 | `submitted` → `assigned` | C | `new --round` |
 | `interrupted|failed|cancelled` → `assigned` | C | `new --retry` |

@@ -5,23 +5,30 @@ Install from the repository root (the folder containing `skills/` and `starter-k
 ## Requirements
 
 - Python 3.9 or newer for `skill-find` and the hooks; Python standard library only.
-- Node 20 or newer for Bridge 2.0; Git for worktree verification. The Bridge test suite passes on Node 22; on Node 24 and newer one filesystem mock in the tests fails, which does not affect the commands themselves.
+- Node 20 or newer for Bridge 2.0; Git for worktree verification. The Bridge test suite passes on Node 20–22; on Node 24 and newer one known filesystem-mock test fails (report it, do not fix it), which does not affect the commands themselves.
 - Bash for the hooks and shell entrypoints. tmux, SSH and each agent CLI are optional and only needed for their respective channels. `agent-usage` also calls provider tools and, for some providers, platform credential storage; inspect it before use.
 - Ruby is optional, used only for the YAML validation command below.
 
 ## 1. Install skills and the search command
 
+The same commands install on a clean machine and update an existing one. For each folder: absent, copy it; identical (`diff -rq`, ignoring `__pycache__` and `*.new`), leave it; different, apply the update rule below. Never `cp -R` over an existing folder.
+
 ```bash
 mkdir -p ~/.agents/skills ~/.agents/skills-library ~/.local/bin ~/.claude/hooks
-cp -R skills/agent-ops/skill-library ~/.agents/skills/
-cp -R skills/agent-ops/verify-first ~/.agents/skills/
-cp -R skills/agent-ops/shell-quirks ~/.agents/skills/
-cp -R skills/agent-ops/agent-bridge ~/.agents/skills/
+for s in skill-library verify-first shell-quirks agent-bridge; do
+  src="skills/agent-ops/$s"; dst="$HOME/.agents/skills/$s"
+  if [ ! -e "$dst" ]; then cp -R "$src" "$dst" && echo "$s: installed"
+  elif diff -rq -x __pycache__ -x '*.new' "$src" "$dst" >/dev/null; then echo "$s: current"
+  else echo "$s: differs, apply the update rule"; fi
+done
 chmod +x ~/.agents/skills/skill-library/scripts/skill-find
-ln -s "$HOME/.agents/skills/skill-library/scripts/skill-find" "$HOME/.local/bin/skill-find"
+[ -e "$HOME/.local/bin/skill-find" ] && [ ! -L "$HOME/.local/bin/skill-find" ] ||
+  ln -sfn "$HOME/.agents/skills/skill-library/scripts/skill-find" "$HOME/.local/bin/skill-find"
 ```
 
-If the link already exists, inspect it with `ls -l ~/.local/bin/skill-find`; keep it if correct. Do not overwrite a different executable blindly. Add `~/.local/bin` to your shell's PATH if necessary. For the current shell:
+Update rule: move the installed folder to `~/.agents/backups/agent-forge-skills/<timestamp>/<agent-root>/<skill>` (never inside a skills directory, or the backup becomes a second discoverable skill), then copy the repository version. Keep an edited `agent-bridge/scripts/model-channels.json` and save the repository's next to it as `model-channels.json.new`.
+
+Create a link only when the name is absent or already a symlink into `~/.agents/skills` (`ln -sfn`); inspect an existing one with `ls -l ~/.local/bin/skill-find`. If another `skill-find` exists there, do not replace it. Add `~/.local/bin` to your shell's startup file only if it is not already there. For the current shell:
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
@@ -35,28 +42,28 @@ For Claude Code, also install real copies into its skill directory:
 
 ```bash
 mkdir -p ~/.claude/skills
-cp -R ~/.agents/skills/skill-library ~/.claude/skills/
-cp -R ~/.agents/skills/verify-first ~/.claude/skills/
-cp -R ~/.agents/skills/shell-quirks ~/.claude/skills/
-cp -R ~/.agents/skills/agent-bridge ~/.claude/skills/
+for s in skill-library verify-first shell-quirks agent-bridge; do
+  src="skills/agent-ops/$s"; dst="$HOME/.claude/skills/$s"
+  if [ ! -e "$dst" ]; then cp -R "$src" "$dst" && echo "$s: installed"
+  elif diff -rq -x __pycache__ -x '*.new' "$src" "$dst" >/dev/null; then echo "$s: current"
+  else echo "$s: differs, apply the update rule"; fi
+done
 ```
 
 Agent-specific discovery can vary; check your tool's skill list after installation.
 
-Optionally expose the Bridge commands (keep their modules beside the originals):
+Optionally expose the Bridge commands (keep their modules beside the originals), with the same link rule:
 
 ```bash
-ln -s "$HOME/.agents/skills/agent-bridge/scripts/bridge-whoami" "$HOME/.local/bin/bridge-whoami"
-ln -s "$HOME/.agents/skills/agent-bridge/scripts/bridge-verify" "$HOME/.local/bin/bridge-verify"
-ln -s "$HOME/.agents/skills/agent-bridge/scripts/bridge-handoff" "$HOME/.local/bin/bridge-handoff"
-ln -s "$HOME/.agents/skills/agent-bridge/scripts/agent-usage" "$HOME/.local/bin/agent-usage"
-ln -s "$HOME/.agents/skills/agent-bridge/scripts/bridge-models" "$HOME/.local/bin/bridge-models"
-ln -s "$HOME/.agents/skills/agent-bridge/scripts/claude-auto" "$HOME/.local/bin/claude-auto"
+for c in bridge-whoami bridge-verify bridge-handoff agent-usage bridge-models claude-auto; do
+  [ -e "$HOME/.local/bin/$c" ] && [ ! -L "$HOME/.local/bin/$c" ] && { echo "$c: exists, not replaced"; continue; }
+  ln -sfn "$HOME/.agents/skills/agent-bridge/scripts/$c" "$HOME/.local/bin/$c"
+done
 ```
 
 ## 2. Add operating rules
 
-Read [RULES.md](RULES.md), then paste the three rule sections into the global rules file of **every** agent you use (each agent reads only its own file, and skill syncs do not carry them):
+Read [RULES.md](RULES.md), then install its marked block (from `<!-- agent-forge-rules:start v... -->` to `<!-- agent-forge-rules:end -->`, markers included) in the global rules file of **every** agent you use (each agent reads only its own file, and skill syncs do not carry them). Per file: if the markers exist, replace the block when the version differs and leave it when it matches; if the three headings exist without markers, replace those sections; otherwise append.
 
 | Agent | Global rules file |
 |---|---|
@@ -65,7 +72,7 @@ Read [RULES.md](RULES.md), then paste the three rule sections into the global ru
 | Gemini CLI / Antigravity | `~/.gemini/GEMINI.md` |
 | OpenCode | `~/.config/opencode/AGENTS.md` |
 | ZCode | `~/.zcode/AGENTS.md` |
-| Cursor | `~/.cursor/rules/<name>.mdc` with `alwaysApply: true` (Cursor reads `.cursor/rules` from the repo and every ancestor directory, so this applies to repos inside `$HOME` only) |
+| Cursor | exactly `~/.cursor/rules/agent-forge-rules.mdc` with `alwaysApply: true` (Cursor reads `.cursor/rules` from the repo and every ancestor directory, so this applies to repos inside `$HOME` only) |
 
 Create the file if it does not exist. Keep any existing project constraints and resolve conflicts deliberately. Rules are instructions; hooks are selective reminders and do not enforce compliance.
 
@@ -78,7 +85,7 @@ cp starter-kit/hooks/skill-find-nudge.sh ~/.claude/hooks/
 chmod +x ~/.claude/hooks/*-nudge.sh
 ```
 
-Merge the following `hooks` entry into `~/.claude/settings.json`. Preserve existing settings and hook arrays; do not replace the whole file. The commands use `$HOME`, so there is no machine-specific absolute path.
+Merge the following `hooks` entry into `~/.claude/settings.json`. Preserve existing settings and hook arrays; do not replace the whole file, and skip an entry whose command is already present. The commands use `$HOME`, so there is no machine-specific absolute path.
 
 ```json
 {
@@ -122,7 +129,7 @@ merge `~/.codex/hooks.json` (keep the scripts in `~/.claude/hooks/` or copy them
 ```
 
 Codex skips non-managed hooks until you review and trust them once: open the Codex TUI and run
-`/hooks`. A changed script needs a new approval. Verified with Codex CLI 0.165.0: a
+`/hooks`. Run it again whenever a hook script is added or updated: a changed script needs a new approval. Verified with Codex CLI 0.165.0: a
 troubleshooting prompt produced three `hook: UserPromptSubmit Completed` lines and the
 verify-first reminder appeared in the session transcript; without the file it did not.
 
@@ -150,12 +157,15 @@ printf '%s\n' '{"prompt":"Build docker compose container deployment"}' | bash ~/
 
 Use that folder only if it does not already exist; remove the temporary guide afterward. An existing active guide can suppress this suggestion by design. In Claude Code, submit the same three prompts and check the hook output or debug log to confirm that host integration also runs them. Standalone script checks do not prove host integration.
 
-Optional checks from the repository root:
+Optional checks, run once, from the repository root (the clone, not the installed folder, so no `__pycache__` appears there) and only when `agent-bridge` was installed or changed:
 
 ```bash
 cd skills/agent-ops/agent-bridge/scripts
 node --test ./*.test.mjs
+python3 bridge-models.test.py
 ```
+
+Node 20–22; on 24+ one known filesystem-mock test fails: report it, do not fix.
 
 Optional YAML check, run once for each installed `SKILL.md`:
 
