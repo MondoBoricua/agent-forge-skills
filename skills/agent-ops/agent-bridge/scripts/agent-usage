@@ -26,21 +26,36 @@ done
 work=$(mktemp -d "${TMPDIR:-/tmp}/agent-usage.XXXXXX") || exit 1
 pids=()
 cleanup() {
-  for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null || :; done
+  for p in ${pids[@]+"${pids[@]}"}; do kill -TERM "$p" 2>/dev/null || :; done  # bash 3.2: an empty array is unbound under set -u
   rm -rf "$work"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Exit 75 = the access token stored on THIS machine has expired (or the server answers 401). The account is fine:
+# Claude Code renews the token the next time it is opened here. This script only reads it, never renews.
+EXPIRED_SESSION_RC=75
+claude_usage_from_keychain() {
+  local service=$1 creds token answer code
+  creds=$(security find-generic-password -s "$service" -w 2>/dev/null) || return 1
+  token=$(printf '%s' "$creds" | python3 -I -c '
+import json,sys,time
+d=json.load(sys.stdin)["claudeAiOauth"]; e=d.get("expiresAt")
+if isinstance(e,(int,float)) and not isinstance(e,bool) and e/1000<=time.time(): sys.exit(75)
+print(d["accessToken"])' 2>/dev/null)
+  case $? in 0) ;; 75) return "$EXPIRED_SESSION_RC" ;; *) return 1 ;; esac
+  [[ -n "$token" ]] || return 1
+  answer=$(curl -sS -m 15 -w '\n%{http_code}' -H "Authorization: Bearer $token" -H 'anthropic-beta: oauth-2025-04-20' \
+    -H 'Content-Type: application/json' https://api.anthropic.com/api/oauth/usage 2>/dev/null) || return 1
+  code=${answer##*$'\n'}
+  [[ "$code" == 401 ]] && return "$EXPIRED_SESSION_RC"
+  [[ "$code" == 2?? ]] || return 1
+  printf '%s\n' "${answer%$'\n'*}"
+}
 claude() {
   if [[ -n "${AGENT_USAGE_CLAUDE_RAW:-}" ]]; then cat -- "$AGENT_USAGE_CLAUDE_RAW"; return; fi
-  local token
-  token=$(security find-generic-password -s 'Claude Code-credentials' -w 2>/dev/null |
-    python3 -I -c 'import json,sys; print(json.load(sys.stdin)["claudeAiOauth"]["accessToken"])' 2>/dev/null) || return 1
-  [[ -n "$token" ]] || return 1
-  curl -fsS -m 15 -H "Authorization: Bearer $token" -H 'anthropic-beta: oauth-2025-04-20' \
-    -H 'Content-Type: application/json' https://api.anthropic.com/api/oauth/usage 2>/dev/null
+  claude_usage_from_keychain 'Claude Code-credentials'
 }
 codex() (
   if [[ -n "${AGENT_USAGE_CODEX_RAW:-}" ]]; then cat -- "$AGENT_USAGE_CODEX_RAW"; exit; fi
@@ -65,9 +80,36 @@ sys.exit(1)' <"$work/codex.stream"; then exit 0; fi
   done
   exit 1
 )
+# `agy -p` falls back to an interactive login when its session is gone and opens the browser on every
+# run. The query gets a no-op opener on PATH and stops at the login prompt with the expired-session
+# code instead of waiting for agy's own 60 s timeout.
+agy_query() (
+  local dir child rc
+  dir=$(mktemp -d "$work/agy-query.XXXXXX") || exit 1
+  printf '#!/bin/sh\nexit 0\n' >"$dir/open" && cp "$dir/open" "$dir/xdg-open" && chmod +x "$dir/open" "$dir/xdg-open" || exit 1
+  PATH="$dir:$PATH" command agy --output-format text -p='/usage' </dev/null >"$dir/out" 2>"$dir/err" & child=$!
+  # agy must be gone before this returns: the caller deletes the no-op opener right after.
+  stop() {
+    local i
+    kill -TERM "$child" 2>/dev/null || return 0
+    for ((i=0;i<30;i++)); do kill -0 "$child" 2>/dev/null || return 0; sleep 0.1; done
+    kill -KILL "$child" 2>/dev/null || :
+    wait "$child" 2>/dev/null || :
+  }
+  trap stop EXIT
+  trap 'exit 143' TERM INT
+  while kill -0 "$child" 2>/dev/null; do
+    if grep -qs 'Authentication required' "$dir/out" "$dir/err"; then exit "$EXPIRED_SESSION_RC"; fi
+    sleep 1
+  done
+  wait "$child"; rc=$?
+  if grep -qs 'Authentication required' "$dir/out" "$dir/err"; then exit "$EXPIRED_SESSION_RC"; fi
+  cat "$dir/out"
+  exit "$rc"
+)
 agy() {
   if [[ -n "${AGENT_USAGE_AGY_RAW:-}" ]]; then cat -- "$AGENT_USAGE_AGY_RAW"
-  else command agy --output-format text -p='/usage' 2>/dev/null; fi
+  else agy_query; fi
 }
 copilot() {
   if [[ -n "${AGENT_USAGE_COPILOT_RAW:-}" ]]; then cat -- "$AGENT_USAGE_COPILOT_RAW"
@@ -211,8 +253,8 @@ except Exception:
 ' "$1"
 }
 
-export -f claude codex cursor agy copilot opencode zai
-export work
+export -f claude codex cursor agy agy_query copilot opencode zai claude_usage_from_keychain
+export work EXPIRED_SESSION_RC
 timed_query() {
   if command -v timeout >/dev/null 2>&1; then timeout "$2" bash -c "$1"
   elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$2" bash -c "$1"
@@ -234,6 +276,8 @@ run_agent() (
   wait "$watch" 2>/dev/null || :
   if [[ -e "$work/$a.timeout" ]] || ((rc == 124)); then
     printf '{"error":"tiempo agotado"}\n' >"$work/$a.json"
+  elif ((rc == EXPIRED_SESSION_RC)); then
+    printf '{"error":"sesión vencida en este equipo: abre %s una vez"}\n' "$a" >"$work/$a.json"
   elif ((rc != 0)); then
     printf '{"error":"consulta fallida"}\n' >"$work/$a.json"
   else

@@ -36,6 +36,7 @@ import { briefLockPath } from './bridge-handoff-paths.mjs';
 import { eventsPath } from './bridge-handoff-paths.mjs';
 import { writeBriefAtomic, loadBriefFile } from './bridge-handoff-brief.mjs';
 import { logDateForIso } from './bridge-handoff-journal.mjs';
+import { renderShowText } from './bridge-handoff-show-text.mjs';
 import { skipCliIfIdentityUnknown, withIsolatedVerifierSessionEnv } from './bridge-handoff-test-host.mjs';
 
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -2518,4 +2519,83 @@ for (const line of fs.readFileSync(events,'utf8').trim().split('\\n')) JSON.pars
       } finally { rmSync(dir, { recursive: true, force: true }); }
     });
   }
+});
+
+describe('bridge-handoff CLI ayuda', () => {
+  it('--help como primer argumento fuera de un repo git (exit 0, Uso: en stderr)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-handoff-nogit-'));
+    try {
+      const r = spawnSync(process.execPath, [BRIDGE_HANDOFF_CLI, '--help'], {
+        cwd: dir,
+        encoding: 'utf8',
+      });
+      assert.equal(r.status, 0, r.stderr || r.stdout);
+      assert.match(r.stderr, /Uso:/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('bridge-handoff show --text y result_path <task_id>', () => {
+  function create(overrides = {}) {
+    const { dir, base } = initRepo();
+    const n = handoffNew({ root: dir,
+      inputPath: writeInput(dir, { ...inputPayload(dir, base, OTHER, []), ...overrides }),
+      requestId: randomUUID(), identity: id(COORD, 'coord', 10) });
+    return { dir, n };
+  }
+
+  it('renderShowText lists task, state, objective, agents and result path', () => {
+    const base = { task_id: 't', status: 'assigned', revision: 1, objective: 'o', coordinator_agent: 'claude', executor_agent: 'codex', result_path: '' };
+    assert.equal(renderShowText(base),
+      'tarea: t\nestado: assigned (revisión 1)\nobjetivo: o\ncoordinador: claude · ejecutor: codex\nresultado: (sin ruta)');
+    assert.match(renderShowText({ ...base, result_path: 'out/r.md' }), /resultado: out\/r\.md$/);
+  });
+
+  it('result_path <task_id> placeholder is expanded once the id exists', () => {
+    const { dir, n } = create({ result_path: 'data/briefs/<task_id>.result.md' });
+    try {
+      assert.equal(n.ok, true, JSON.stringify(n));
+      assert.equal(n.contract.result_path, `data/briefs/${n.contract.task_id}.result.md`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('retry: a <task_id> placeholder in the new input is expanded too', () => {
+    const { dir, base } = initRepo();
+    try {
+      const n = handoffNew({ root: dir, inputPath: writeInput(dir, inputPayload(dir, base, OTHER)),
+        requestId: randomUUID(), identity: id(COORD) });
+      const taskId = n.contract.task_id;
+      assert.equal(handoffStatusSet({ root: dir, taskId, state: 'running', expectRevision: 1,
+        requestId: randomUUID(), note: '', identity: id(OTHER) }).ok, true);
+      assert.equal(handoffStatusSet({ root: dir, taskId, state: 'interrupted', expectRevision: 2,
+        requestId: randomUUID(), note: 'disconnect', identity: id(OTHER),
+        interruptClass: 'disconnect', outcome: 'unknown' }).ok, true);
+      const retry = handoffNew({ root: dir,
+        inputPath: writeInput(dir, { ...inputPayload(dir, base, OTHER), result_path: 'out/<task_id>.md' }),
+        requestId: randomUUID(), identity: id(COORD), retryTaskId: taskId,
+        expectRevision: handoffShow({ root: dir, taskId }).contract.revision,
+        confirmTerminated: 'yes-terminated' });
+      assert.equal(retry.ok, true, JSON.stringify(retry));
+      assert.equal(retry.contract.result_path, `out/${retry.contract.task_id}.md`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('CLI show: --text prints the summary, --json and the default stay JSON', () => {
+    const { dir, n } = create({ result_path: 'data/briefs/<task_id>.result.md' });
+    try {
+      const show = (...flags) => spawnSync(process.execPath,
+        [BRIDGE_HANDOFF_CLI, 'show', n.contract.task_id, '--root', dir, ...flags], { cwd: dir, encoding: 'utf8' });
+      const text = show('--text');
+      assert.equal(text.status, 0, text.stderr || text.stdout);
+      assert.match(text.stdout, new RegExp(`^tarea: ${n.contract.task_id}\\nestado: assigned \\(revisión 1\\)\\n`));
+      assert.match(text.stdout, new RegExp(`resultado: data/briefs/${n.contract.task_id}\\.result\\.md\\n$`));
+      for (const flags of [['--json'], []]) {
+        const json = show(...flags);
+        assert.equal(json.status, 0, json.stderr || json.stdout);
+        assert.equal(JSON.parse(json.stdout).task_id, n.contract.task_id);
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
 });

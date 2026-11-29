@@ -378,7 +378,7 @@ function baseInputContract(input, root, repoKey, family) {
     completion_criteria: input.completion_criteria || '',
     stop_conditions: input.stop_conditions || '',
     evidence_required: input.evidence_required ?? [],
-    result_path: input.result_path ?? '',
+    result_path: String(input.result_path ?? '').replaceAll('<task_id>', task_id),
     created_at: ts,
     updated_at: ts,
     deadline: input.deadline ?? null,
@@ -709,6 +709,7 @@ export function handoffNew({
           updated_at: ts,
           allow_overlap_recorded: allowOverlap || c.allow_overlap_recorded,
         };
+        if (typeof next.result_path === 'string') next.result_path = next.result_path.replaceAll('<task_id>', next.task_id);
         if (firstLocalBaseline) Object.assign(next, firstLocalBaseline);
         const v = validateHandoffContract({ ...next, revision: expectRevision + 1 });
         if (!v.ok) return fail(3, 'invalid_contract', { detail: v });

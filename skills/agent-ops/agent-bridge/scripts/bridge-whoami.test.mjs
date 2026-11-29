@@ -192,3 +192,241 @@ describe('bridge-whoami resolveIdentity', () => {
     assert.ok(r.signals.some((s) => s.value === 'claude'));
   });
 });
+
+// Process snapshot: POSIX quoting and a failed live snapshot
+describe('bridge-whoami process snapshot', () => {
+  it('POSIX: comilla literal en ruta no rompe clasificación de args', () => {
+    // Sin ancestro zcode: la familia solo puede salir de los args de node.
+    const ps = tableFromRows([{ pid: 10, ppid: 0, comm: 'node' }]);
+    const zcodeLine = 'node /tmp/a"b/zcode.mjs --version';
+    const rZ = resolveIdentity({
+      psTable: ps,
+      startPid: 10,
+      platform: 'darwin',
+      nodeArgsByPid: new Map([[10, zcodeLine]]),
+      env: {},
+    });
+    assert.equal(rZ.agent_family, 'zcode');
+    const serverLine = 'node /tmp/a"b/server.mjs --file /tmp/codex.js';
+    const ps2 = tableFromRows([{ pid: 10, ppid: 1, comm: 'node' }]);
+    const rCodex = resolveIdentity({
+      psTable: ps2,
+      startPid: 10,
+      platform: 'linux',
+      nodeArgsByPid: new Map([[10, serverLine]]),
+      env: {},
+    });
+    assert.equal(rCodex.agent_family, 'unknown');
+  });
+
+
+  it('readSnapshot fallido añade hint process_snapshot_failed', () => {
+    const r = resolveIdentity({
+      readSnapshot: () => ({
+        psTable: new Map(),
+        nodeArgsByPid: new Map(),
+        hints: [{ kind: 'process_snapshot_failed', detail: 'timeout' }],
+      }),
+      env: {},
+    });
+    assert.ok(r.hints.some((h) => h.kind === 'process_snapshot_failed'));
+    assert.equal(r.agent_family, 'unknown');
+  });
+});
+
+import {
+  parseWin32ProcessJson,
+  parseWin32CreationDate,
+  tokenizeCommandLine,
+  classifyComm,
+  classifyNodeArgs,
+  normalizeCommName,
+} from './bridge-whoami-resolve-helpers.mjs';
+
+describe('bridge-whoami win32 helpers', () => {
+  it('parseWin32ProcessJson: objeto único, null CommandLine, JSON inválido', () => {
+    const one = parseWin32ProcessJson(
+      JSON.stringify({
+        ProcessId: 9,
+        ParentProcessId: 8,
+        Name: 'node.exe',
+        CommandLine: '"C:\\nvm\\node.exe" C:\\cursor-agent\\index.js',
+      }),
+    );
+    assert.equal(one.psTable.size, 1);
+    assert.equal(one.psTable.get(9).comm, 'node.exe');
+    assert.ok(one.nodeArgsByPid.has(9));
+    const empty = parseWin32ProcessJson('{not json');
+    assert.equal(empty.psTable.size, 0);
+    const noCmd = parseWin32ProcessJson(
+      JSON.stringify({ ProcessId: 1, ParentProcessId: 0, Name: 'idle', CommandLine: null }),
+    );
+    assert.equal(noCmd.nodeArgsByPid.size, 0);
+  });
+
+  it('classifyComm quita .exe y toma basename con backslashes', () => {
+    assert.equal(classifyComm('C:\\Windows\\System32\\codex.exe'), 'codex');
+    assert.equal(classifyComm('pwsh.exe'), null);
+    assert.equal(normalizeCommName('node.exe'), 'node');
+  });
+
+  it('classifyNodeArgs: cursor-agent por segmento de ruta, no index.js suelto', () => {
+    const win32 = { platform: 'win32' };
+    const cursorLine =
+      '"C:\\Users\\user\\cursor-agent\\versions\\1\\node.exe" C:\\Users\\user\\cursor-agent\\versions\\1\\index.js';
+    assert.equal(classifyNodeArgs(cursorLine, win32), 'cursor');
+    assert.equal(classifyNodeArgs('node scripts\\server.mjs', win32), null);
+    const codexLine =
+      '"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\X\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js"';
+    assert.equal(classifyNodeArgs(codexLine, win32), 'codex');
+  });
+
+  it('classifyNodeArgs: basename POSIX cursor-agent.js (regresión baseline)', () => {
+    assert.equal(classifyNodeArgs('node /opt/bin/cursor-agent.js', { platform: 'darwin' }), 'cursor');
+    assert.equal(
+      classifyNodeArgs('node /tmp/a"b/zcode.mjs --version', { platform: 'darwin' }),
+      'zcode',
+    );
+    assert.equal(
+      classifyNodeArgs('node /tmp/a"b/server.mjs --file /tmp/codex.js', { platform: 'darwin' }),
+      null,
+    );
+  });
+
+  it('tokenizeCommandLine: ruta parcialmente citada y comilla escapada', () => {
+    const glued = String.raw`node.exe "C:\Program Files"\cursor-agent\index.js`;
+    const tokens = tokenizeCommandLine(glued);
+    assert.equal(tokens.length, 2);
+    assert.equal(tokens[1], String.raw`C:\Program Files\cursor-agent\index.js`);
+    assert.equal(classifyNodeArgs(glued, { platform: 'win32' }), 'cursor');
+    const fullyQuoted = String.raw`node.exe "C:\Program Files\cursor-agent\index.js"`;
+    assert.deepEqual(tokenizeCommandLine(fullyQuoted), [
+      'node.exe',
+      String.raw`C:\Program Files\cursor-agent\index.js`,
+    ]);
+    const escaped = 'node "say \\"hi\\""';
+    assert.deepEqual(tokenizeCommandLine(escaped), ['node', 'say "hi"']);
+    const posix = 'node /home/user/.zcode/runtime/current/bin/zcode.mjs -p hi';
+    assert.deepEqual(tokenizeCommandLine(posix), posix.trim().split(/\s+/));
+  });
+
+  it('parseWin32CreationDate: CIM /Date(ms)/ e ISO', () => {
+    assert.equal(parseWin32CreationDate('/Date(1794373448138)/'), 1794373448138);
+    assert.ok(parseWin32CreationDate('2026-11-10T12:00:00.000Z'));
+    assert.equal(parseWin32CreationDate('nope'), null);
+  });
+
+  function cimRows(rows) {
+    return rows.map((r) => ({
+      ProcessId: r.pid,
+      ParentProcessId: r.ppid,
+      Name: r.comm,
+      CommandLine: r.commandLine ?? null,
+      CreationDate: r.creationDate ?? null,
+    }));
+  }
+
+  function winChain(rows, startPid, extra = {}) {
+    const { psTable, nodeArgsByPid } = parseWin32ProcessJson(JSON.stringify(cimRows(rows)));
+    const merged = extra.nodeArgsByPid
+      ? new Map([...nodeArgsByPid, ...extra.nodeArgsByPid])
+      : nodeArgsByPid;
+    return resolveIdentity({
+      psTable,
+      startPid,
+      nodeArgsByPid: merged,
+      env: extra.env ?? {},
+      platform: extra.platform ?? 'win32',
+    });
+  }
+
+  it('cadenas Windows: codex, opencode, cursor, claude, agy', () => {
+    const codexChain = winChain(
+      [
+        { pid: 40, ppid: 39, comm: 'node.exe' },
+        { pid: 39, ppid: 38, comm: 'cmd.exe' },
+        { pid: 38, ppid: 37, comm: 'pwsh.exe' },
+        { pid: 37, ppid: 1, comm: 'codex.exe' },
+      ],
+      40,
+    );
+    assert.equal(codexChain.agent_family, 'codex');
+
+    const opencodeChain = winChain(
+      [
+        { pid: 50, ppid: 49, comm: 'node.exe' },
+        { pid: 49, ppid: 48, comm: 'cmd.exe' },
+        { pid: 48, ppid: 47, comm: 'opencode.exe' },
+        { pid: 47, ppid: 46, comm: 'pwsh.exe' },
+        { pid: 46, ppid: 1, comm: 'herdr-core.exe' },
+      ],
+      50,
+    );
+    assert.equal(opencodeChain.agent_family, 'opencode');
+
+    const cursorChain = winChain(
+      [
+        {
+          pid: 60,
+          ppid: 59,
+          comm: 'node.exe',
+          commandLine: '"C:\\cursor-agent\\node.exe" C:\\cursor-agent\\2026.11.10\\index.js',
+        },
+        { pid: 59, ppid: 58, comm: 'pwsh.exe' },
+      ],
+      60,
+    );
+    assert.equal(cursorChain.agent_family, 'cursor');
+
+    assert.equal(
+      winChain([{ pid: 70, ppid: 69, comm: 'node.exe' }, { pid: 69, ppid: 1, comm: 'claude.exe' }], 70)
+        .agent_family,
+      'claude',
+    );
+    assert.equal(
+      winChain([{ pid: 80, ppid: 79, comm: 'node.exe' }, { pid: 79, ppid: 1, comm: 'agy.exe' }], 80).agent_family,
+      'agy',
+    );
+  });
+
+  it('procesos Windows que no son agentes', () => {
+    for (const comm of [
+      'codex-windows-sandbox-service.exe',
+      'codex-computer-use-swift.exe',
+      'codex-code-mode-host.exe',
+      'security-agent.exe',
+      'VendorSwAgent.exe',
+      'herdr-core.exe',
+      'ChatGPT.exe',
+    ]) {
+      const r = winChain([{ pid: 2, ppid: 1, comm: 'node.exe' }, { pid: 1, ppid: 0, comm }], 2);
+      assert.equal(r.agent_family, 'unknown', comm);
+    }
+  });
+
+  it('rechaza padre con PID reutilizado (CreationDate más nuevo que el hijo)', () => {
+    const day10 = '2026-11-10T00:00:00.000Z';
+    const day11 = '2026-11-11T00:00:00.000Z';
+    const r = winChain(
+      [
+        { pid: 10, ppid: 20, comm: 'node.exe', creationDate: day10 },
+        { pid: 20, ppid: 0, comm: 'codex.exe', creationDate: day11 },
+      ],
+      10,
+    );
+    assert.equal(r.agent_family, 'unknown');
+  });
+
+  it('ciclo 10→20→10 termina sin colgarse', () => {
+    const t = '2026-11-10T12:00:00.000Z';
+    const r = winChain(
+      [
+        { pid: 10, ppid: 20, comm: 'node.exe', creationDate: t },
+        { pid: 20, ppid: 10, comm: 'cmd.exe', creationDate: t },
+      ],
+      10,
+    );
+    assert.equal(r.agent_family, 'unknown');
+    assert.ok(r.signals.length <= 2);
+  });
+});

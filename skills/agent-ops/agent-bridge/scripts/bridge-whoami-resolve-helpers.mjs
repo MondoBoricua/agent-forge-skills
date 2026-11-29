@@ -30,8 +30,16 @@ export const NODE_SCRIPT_RULES = [
   [/^gemini/i, 'gemini'],
 ];
 
+/** Basename del ejecutable o comm; en Windows quita `.exe` y acepta `\` o `/`. */
+export function normalizeCommName(comm) {
+  let c = (comm || '').trim().replace(/\\/g, '/');
+  c = basename(c);
+  if (/\.exe$/i.test(c)) c = c.slice(0, -4);
+  return c;
+}
+
 export function classifyComm(comm) {
-  const c = basename((comm || '').trim());
+  const c = normalizeCommName(comm);
   for (const [re, family] of COMM_RULES) {
     if (re.test(c)) return family;
   }
@@ -39,24 +47,142 @@ export function classifyComm(comm) {
   return null;
 }
 
-/** Solo el primer script tras `node` (sin flags); el resto de args no cuenta. */
-export function classifyNodeArgs(argsLine) {
-  if (!argsLine) return null;
-  const parts = argsLine.trim().split(/\s+/);
+/**
+ * Tokeniza argv al estilo MSVC: espacio solo fuera de comillas; texto citado
+ * y sin citar puede formar UN solo argumento (`"C:\\Foo"\\bar`); backslashes ante `"` siguen reglas 2n/2n+1.
+ */
+export function tokenizeCommandLine(line) {
+  if (!line) return [];
+  const s = line.trim();
+  const tokens = [];
   let i = 0;
-  const head = basename(parts[0] || '');
-  if (/^node(\d+)?$/i.test(head) || /^nodejs$/i.test(head)) i = 1;
-  while (i < parts.length && parts[i].startsWith('-')) i += 1;
-  if (i >= parts.length) return null;
-  const base = basename(parts[i]);
+  while (i < s.length) {
+    while (i < s.length && /\s/.test(s[i])) i += 1;
+    if (i >= s.length) break;
+    let tok = '';
+    let inQuotes = false;
+    while (i < s.length) {
+      if (!inQuotes && /\s/.test(s[i])) break;
+      if (s[i] === '\\') {
+        let bs = 0;
+        while (i < s.length && s[i] === '\\') {
+          bs += 1;
+          i += 1;
+        }
+        if (i < s.length && s[i] === '"') {
+          if (bs % 2 === 1) {
+            tok += '\\'.repeat((bs - 1) / 2);
+            tok += '"';
+            i += 1;
+          } else {
+            tok += '\\'.repeat(bs / 2);
+            inQuotes = !inQuotes;
+            i += 1;
+          }
+          continue;
+        }
+        tok += '\\'.repeat(bs);
+        continue;
+      }
+      if (s[i] === '"') {
+        inQuotes = !inQuotes;
+        i += 1;
+        continue;
+      }
+      tok += s[i];
+      i += 1;
+    }
+    tokens.push(tok);
+  }
+  return tokens;
+}
+
+function classifyScriptPath(scriptPath) {
+  const norm = String(scriptPath).replace(/\\/g, '/');
+  const segments = norm.split('/').filter(Boolean);
+  // Segmento de directorio cursor-agent (Windows) además de la regla POSIX por basename
+  if (segments.some((seg) => /^cursor-agent$/i.test(seg))) return 'cursor';
+  const base = basename(norm);
   for (const [re, family] of NODE_SCRIPT_RULES) {
     if (re.test(base)) return family;
   }
   return null;
 }
 
+/** Solo el primer script tras `node` (sin flags); el resto de args no cuenta. */
+export function classifyNodeArgs(argsLine, opts = {}) {
+  if (!argsLine) return null;
+  // POSIX `ps` usa split por espacios; MSVC solo en snapshots win32
+  const platform = opts.platform ?? process.platform;
+  const parts =
+    platform === 'win32' ? tokenizeCommandLine(argsLine) : argsLine.trim().split(/\s+/);
+  let i = 0;
+  const head = platform === 'win32' ? normalizeCommName(parts[0] || '') : basename(parts[0] || '');
+  if (/^node(\d+)?$/i.test(head) || /^nodejs$/i.test(head)) i = 1;
+  while (i < parts.length && parts[i].startsWith('-')) i += 1;
+  if (i >= parts.length) return null;
+  return platform === 'win32' ? classifyScriptPath(parts[i]) : (() => {
+    const base = basename(parts[i]);
+    for (const [re, family] of NODE_SCRIPT_RULES) {
+      if (re.test(base)) return family;
+    }
+    return null;
+  })();
+}
+
+/** CreationDate de CIM: /Date(ms)/ en PS 5.1 u ISO en versiones nuevas. */
+export function parseWin32CreationDate(value) {
+  if (value == null || value === '') return null;
+  const str = String(value).trim();
+  const m = str.match(/^\/Date\((-?\d+)\)\/$/);
+  if (m) {
+    const ms = Number(m[1]);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const parsed = Date.parse(str);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * JSON de Get-CimInstance Win32_Process (un objeto o arreglo).
+ * @returns {{ psTable: Map<number,{pid,ppid,comm,creationMs}>, nodeArgsByPid: Map<number,string> }}
+ */
+export function parseWin32ProcessJson(text) {
+  const psTable = new Map();
+  const nodeArgsByPid = new Map();
+  const raw = (text || '').trim();
+  if (!raw) return { psTable, nodeArgsByPid };
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return { psTable, nodeArgsByPid };
+  }
+  const rows = Array.isArray(data) ? data : [data];
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const pid = Number(row.ProcessId);
+    const ppid = Number(row.ParentProcessId);
+    const name = row.Name != null ? String(row.Name).trim() : '';
+    if (!Number.isFinite(pid)) continue;
+    psTable.set(pid, {
+      pid,
+      ppid: Number.isFinite(ppid) ? ppid : 0,
+      comm: name,
+      creationMs: parseWin32CreationDate(row.CreationDate),
+    });
+    const cmd = row.CommandLine;
+    if (cmd == null || !String(cmd).trim()) continue;
+    const commKey = normalizeCommName(name);
+    if (/^node(\d+)?$/i.test(commKey) || /^nodejs$/i.test(commKey)) {
+      nodeArgsByPid.set(pid, String(cmd).trim());
+    }
+  }
+  return { psTable, nodeArgsByPid };
+}
+
 /** Sube la cadena de padres y devuelve señales + familia más cercana. */
-export function resolveClosestFromChain(chain, nodeArgsByPid, readNodeArgs) {
+export function resolveClosestFromChain(chain, nodeArgsByPid, readNodeArgs, opts = {}) {
   const signals = [];
   let closestFamily = null;
   let closestDistance = Infinity;
@@ -65,7 +191,7 @@ export function resolveClosestFromChain(chain, nodeArgsByPid, readNodeArgs) {
     let family = classifyComm(comm);
     if (family === '__node__') {
       const argsLine = nodeArgsByPid.get(pid) ?? readNodeArgs?.(pid);
-      family = classifyNodeArgs(argsLine);
+      family = classifyNodeArgs(argsLine, { platform: opts.platform });
     }
     if (family && family !== '__node__') {
       signals.push({ kind: 'ancestor', value: family, distance: i });

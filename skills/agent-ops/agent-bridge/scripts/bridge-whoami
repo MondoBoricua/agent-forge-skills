@@ -12,6 +12,7 @@ import {
   resolveClosestFromChain,
   scanEnvFamilies,
   decideAgentFromAncestor,
+  parseWin32ProcessJson,
 } from './bridge-whoami-resolve-helpers.mjs';
 
 const SCHEMA_VERSION = 1;
@@ -42,6 +43,16 @@ function buildParentChain(startPid, psTable) {
     const row = psTable.get(pid);
     if (!row) break;
     chain.push(row);
+    const parent = psTable.get(row.ppid);
+    if (!parent) break;
+    // PID reutilizado: padre más nuevo que el hijo no puede ser ancestro real
+    if (
+      row.creationMs != null &&
+      parent.creationMs != null &&
+      parent.creationMs > row.creationMs
+    ) {
+      break;
+    }
     pid = row.ppid;
   }
   return chain;
@@ -49,17 +60,30 @@ function buildParentChain(startPid, psTable) {
 
 /**
  * Resuelve identidad a partir de datos inyectables (tests) o entorno vivo.
- * @param {{ psTable?: Map, env?: Record<string,string>, tmux?: { pane_id?: string, tmux_session?: string }, startPid?: number, nodeArgsByPid?: Map<number,string> }} opts
+ * @param {{ psTable?: Map, env?: Record<string,string>, tmux?: { pane_id?: string, tmux_session?: string }, startPid?: number, nodeArgsByPid?: Map<number,string>, platform?: string, readSnapshot?: () => { psTable, nodeArgsByPid, hints? } }} opts
  */
 export function resolveIdentity(opts = {}) {
   const env = opts.env ?? process.env;
+  const platformName = opts.platform ?? process.platform;
   const startPid = opts.startPid ?? process.ppid;
-  const psTable = opts.psTable ?? parsePsTable(readPsOnce());
-  const nodeArgsByPid = opts.nodeArgsByPid ?? new Map();
-  const readNodeArgs = opts.psTable ? undefined : readNodeArgsLive;
+  let psTable = opts.psTable;
+  let nodeArgsByPid = opts.nodeArgsByPid;
+  let snapshotHints = [];
+  if (!psTable) {
+    const live = (opts.readSnapshot ?? readProcessSnapshot)();
+    psTable = live.psTable;
+    nodeArgsByPid = opts.nodeArgsByPid ?? live.nodeArgsByPid;
+    snapshotHints = live.hints ?? [];
+  } else {
+    nodeArgsByPid = nodeArgsByPid ?? new Map();
+  }
+  const readNodeArgs =
+    opts.psTable || process.platform === 'win32' ? undefined : readNodeArgsLive;
 
   const chain = buildParentChain(startPid, psTable);
-  const { signals, closestFamily } = resolveClosestFromChain(chain, nodeArgsByPid, readNodeArgs);
+  const { signals, closestFamily } = resolveClosestFromChain(chain, nodeArgsByPid, readNodeArgs, {
+    platform: platformName,
+  });
   const { hints, envFamilies, sessionIdKeys } = scanEnvFamilies(env);
   const decided = decideAgentFromAncestor(closestFamily, envFamilies);
   let { agent_family, confidence, reason, conflicts } = decided;
@@ -94,14 +118,48 @@ export function resolveIdentity(opts = {}) {
     tmux_session: tmux.tmux_session ?? null,
     signals,
     conflicts,
-    hints,
+    hints: [...hints, ...snapshotHints],
     reason,
   };
 }
 
-function readPsOnce() {
+function snapshotFailDetail(r) {
+  if (r.error) return String(r.error.message || r.error).slice(0, 120);
+  if (r.status) return `exit ${r.status}`;
+  if (!(r.stdout || '').trim()) return 'stdout vacío';
+  return 'fallo de snapshot';
+}
+
+function readProcessSnapshot() {
+  const empty = { psTable: new Map(), nodeArgsByPid: new Map(), hints: [] };
+  if (process.platform === 'win32') {
+    const r = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'; " +
+          'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine,CreationDate | ConvertTo-Json -Compress',
+      ],
+      {
+        encoding: 'utf8',
+        timeout: 8000,
+        windowsHide: true,
+        maxBuffer: 64 * 1024 * 1024,
+      },
+    );
+    if (r.error || r.status !== 0 || !(r.stdout || '').trim()) {
+      return {
+        ...empty,
+        hints: [{ kind: 'process_snapshot_failed', detail: snapshotFailDetail(r) }],
+      };
+    }
+    const parsed = parseWin32ProcessJson(r.stdout || '');
+    return { ...parsed, hints: [] };
+  }
   const r = spawnSync('ps', ['-axo', 'pid=,ppid=,comm='], { encoding: 'utf8', timeout: 1500 });
-  return r.stdout || '';
+  return { psTable: parsePsTable(r.stdout || ''), nodeArgsByPid: new Map(), hints: [] };
 }
 
 function readNodeArgsLive(pid) {

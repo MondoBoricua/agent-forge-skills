@@ -6,6 +6,7 @@ import { resolve, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveIdentity } from './bridge-whoami';
 import { readExecutionTokenFromInvocation } from './bridge-handoff-execution-token.mjs';
+import { renderShowText } from './bridge-handoff-show-text.mjs';
 import {
   handoffNew,
   handoffStatusSet,
@@ -24,7 +25,7 @@ function printUsage() {
   bridge-handoff status TASK --set STATE --expect-revision N --request-id UUID --note TEXT [--class CLASS] [--outcome unknown] [--run-checks]
   bridge-handoff status TASK --reconcile --expect-revision N --request-id UUID
   bridge-handoff done TASK --result FILE --note TEXT --expect-revision N --request-id UUID [--token TOKEN]
-  bridge-handoff show TASK
+  bridge-handoff show TASK [--json|--text]
   bridge-handoff unlock TASK --force --expect-revision N --request-id UUID
   bridge-handoff new ... --retry TASK --expect-revision N | --round TASK --expect-revision N
 Opciones: --root DIR, --json|--text, --token TOKEN (ejecutor; o env BRIDGE_EXECUTION_TOKEN), --help
@@ -111,11 +112,19 @@ function parseCommon(argv, startIdx) {
   return { root, jsonOut, executionToken: readExecutionTokenFromInvocation(executionToken) };
 }
 
+function argvRequestsHelp(argv) {
+  return argv.some((a) => a === '-h' || a === '--help');
+}
+
 function main() {
   const argv = process.argv.slice(2);
   if (!argv.length) {
     printUsage();
     die(3);
+  }
+  if (argvRequestsHelp(argv)) {
+    printUsage();
+    die(0);
   }
   const cmd = argv[0];
   const common = parseCommon(argv, 1);
@@ -138,7 +147,8 @@ function main() {
       reportHandoffFailure(r, common.jsonOut);
       die(r.exit);
     }
-    emit(r.contract, common.jsonOut);
+    if (common.jsonOut) emit(r.contract, true);
+    else process.stdout.write(`${renderShowText(r.contract)}\n`);
     die(0);
   }
 

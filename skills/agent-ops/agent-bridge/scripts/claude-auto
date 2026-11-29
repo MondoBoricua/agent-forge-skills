@@ -14,9 +14,14 @@
 #
 # Lo llaman los alias `claude` de zsh y fish. `claude-new` = sin resume.
 #   CLAUDE_AUTO_DRY=1  → imprime la decisión y el comando, no lanza nada.
+#   CLAUDE_AUTO_SAFE=1 → no añade --dangerously-skip-permissions.
 set -u
 CLAUDE_BIN="$HOME/.local/bin/claude"
-BASE_FLAGS=(--dangerously-skip-permissions)
+if [[ ${CLAUDE_AUTO_SAFE:-0} == 1 ]]; then
+  BASE_FLAGS=()
+else
+  BASE_FLAGS=(--dangerously-skip-permissions)
+fi
 
 why=""
 for a in "$@"; do
@@ -52,7 +57,9 @@ fi
 
 if [[ ${CLAUDE_AUTO_DRY:-0} == 1 ]]; then
   echo "claude-auto: $decision"
-  printf 'claude-auto: exec %q' "$CLAUDE_BIN"; printf ' %q' "${BASE_FLAGS[@]}" "${extra[@]}" "$@"; echo
+  printf 'claude-auto: exec %q' "$CLAUDE_BIN"
+  for a in ${BASE_FLAGS[@]+"${BASE_FLAGS[@]}"} ${extra[@]+"${extra[@]}"} "$@"; do printf ' %q' "$a"; done
+  echo
   exit 0
 fi
-exec "$CLAUDE_BIN" "${BASE_FLAGS[@]}" "${extra[@]}" "$@"
+exec "$CLAUDE_BIN" ${BASE_FLAGS[@]+"${BASE_FLAGS[@]}"} ${extra[@]+"${extra[@]}"} "$@"
