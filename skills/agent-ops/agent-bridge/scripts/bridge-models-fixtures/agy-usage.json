@@ -1,0 +1,61 @@
+{
+  "agy": {
+    "windows": [
+      {
+        "agent": "agy",
+        "bucket": "Gemini Models",
+        "window": "7 días",
+        "used_pct": 1.0,
+        "remaining_pct": 99.0,
+        "resets_at": "2026-11-11T11:27:15-04:00",
+        "state": "available",
+        "reason": "",
+        "group": "Gemini Models"
+      },
+      {
+        "agent": "agy",
+        "bucket": "Gemini Models",
+        "window": "5 horas",
+        "used_pct": 2.0,
+        "remaining_pct": 98.0,
+        "resets_at": "2026-11-05T04:59:47-04:00",
+        "state": "available",
+        "reason": "",
+        "group": "Gemini Models"
+      },
+      {
+        "agent": "agy",
+        "bucket": "Claude and GPT models",
+        "window": "7 días",
+        "used_pct": 0.0,
+        "remaining_pct": 100.0,
+        "resets_at": "2026-11-12T00:40:15-04:00",
+        "state": "available",
+        "reason": "",
+        "group": "Claude and GPT models"
+      },
+      {
+        "agent": "agy",
+        "bucket": "Claude and GPT models",
+        "window": "5 horas",
+        "used_pct": 0.0,
+        "remaining_pct": 100.0,
+        "resets_at": "2026-11-05T05:40:15-04:00",
+        "state": "available",
+        "reason": "",
+        "group": "Claude and GPT models"
+      },
+      {
+        "agent": "agy",
+        "bucket": "Gemini 4 Argon",
+        "window": "7 días",
+        "used_pct": 100.0,
+        "remaining_pct": 0.0,
+        "resets_at": "2026-11-07T15:43:28-04:00",
+        "state": "exhausted",
+        "reason": "",
+        "group": "Gemini 4 Argon"
+      }
+    ]
+  }
+}

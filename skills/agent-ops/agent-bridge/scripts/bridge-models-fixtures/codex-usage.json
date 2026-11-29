@@ -1,0 +1,33 @@
+{
+  "codex": {
+    "windows": [
+      {
+        "agent": "codex",
+        "bucket": "codex",
+        "window": "7 días",
+        "used_pct": 52.0,
+        "remaining_pct": 48.0,
+        "resets_at": "2026-11-10T02:41:02-04:00",
+        "state": "available",
+        "reason": ""
+      },
+      {
+        "agent": "codex",
+        "bucket": "codex",
+        "window": "secondary",
+        "used_pct": null,
+        "remaining_pct": null,
+        "resets_at": null,
+        "state": "unknown",
+        "reason": "ventana null/ausente: no medida",
+        "applicable": false
+      }
+    ],
+    "credits_informational": {
+      "hasCredits": false,
+      "unlimited": false,
+      "balance": "0"
+    },
+    "plan": "prolite"
+  }
+}

@@ -47,6 +47,11 @@ The coordinator copies the `execution_token` from the output of `new` (or `--ret
 
 ## Commands that must pass
 
+Full checks: run **once** by (executor | coordinator), on the clean final tree, raw output saved to `raw-checks.txt`
+with the command, exit code and `git rev-parse HEAD`. While iterating run only the tests of what you touched. Every other
+layer reads that file and re-runs only if the tree changed, the commit does not match, another host is required or the
+code is risky (see SKILL.md, "Run the full required checks once per tree state").
+
 ```bash
 # cwd: …
 command

@@ -1,0 +1,65 @@
+{
+  "claude": {
+    "windows": [
+      {
+        "agent": "claude",
+        "bucket": "five_hour",
+        "window": "5 horas",
+        "used_pct": null,
+        "remaining_pct": null,
+        "resets_at": null,
+        "state": "unknown",
+        "reason": "ventana null/ausente: no medida",
+        "applicable": false
+      },
+      {
+        "agent": "claude",
+        "bucket": "seven_day",
+        "window": "7 días",
+        "used_pct": 37.0,
+        "remaining_pct": 63.0,
+        "resets_at": "2026-11-12T08:00:00-04:00",
+        "state": "available",
+        "reason": "",
+        "limit_dollars": 200,
+        "used_dollars": 74,
+        "remaining_dollars": 126
+      },
+      {
+        "agent": "claude",
+        "bucket": "seven_day_opus",
+        "window": "7 días Opus",
+        "used_pct": null,
+        "remaining_pct": null,
+        "resets_at": null,
+        "state": "unknown",
+        "reason": "ventana null/ausente: no medida",
+        "applicable": false
+      },
+      {
+        "agent": "claude",
+        "bucket": "seven_day_sonnet",
+        "window": "7 días Sonnet",
+        "used_pct": null,
+        "remaining_pct": null,
+        "resets_at": null,
+        "state": "unknown",
+        "reason": "ventana null/ausente: no medida",
+        "applicable": false
+      },
+      {
+        "agent": "claude",
+        "bucket": "extra_usage",
+        "window": "extra (informativo)",
+        "used_pct": 0.0,
+        "remaining_pct": 100.0,
+        "resets_at": null,
+        "state": "unknown",
+        "reason": "sin pagos extra; no habilita disponibilidad",
+        "informational": true,
+        "is_enabled": false,
+        "spend_limit_reached": false
+      }
+    ]
+  }
+}

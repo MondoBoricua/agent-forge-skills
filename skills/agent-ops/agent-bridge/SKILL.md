@@ -43,8 +43,8 @@ An executor follows its assigned scope and does not take over root coordination.
 No agent or model should be a permanent favorite; explicit user preferences take precedence,
 accompanied by a warning if the chosen route has constraints. Before selecting, measure quota
 (`agent-usage`), check the repository delegation log, and apply the task-class table below. The
-`bridge-models select` helper that automates this ranking is not bundled yet (see
-"Shared benchmark and model selection"); its interface looks like:
+bundled `scripts/bridge-models select` helper automates this ranking (see "Shared benchmark and
+model selection"):
 
 ```bash
 bridge-models select --class intermediate --host <host>
@@ -67,7 +67,27 @@ individual channels and tmux sessions.
 ## Isolate and close the brief
 
 - Assign one worktree per executor: `git worktree add ../app-worker -b task/worker`.
-- Prohibit commits to the production branch. The coordinator reviews, tests, and integrates.
+- Prohibit commits to the production branch. The coordinator reviews the diff and the test
+  evidence, and integrates.
+- Run the full required checks once per tree state; no layer repeats a run it can read:
+  - While iterating, an executor or sub-executor runs only the tests of what it touched.
+  - The full checks run once, by whoever produced the final tree of the delivery, with the tree
+    clean. Save the raw output beside the report as `raw-checks.txt`, headed by the command, the
+    exit code, and `git rev-parse HEAD`.
+  - The layer above reads that file instead of re-running. When `git rev-parse HEAD` matches the
+    recorded commit and `git status --porcelain` is empty, the run counts. Spend the effort on
+    what a test run does not show: the diff against the brief and one live check of the
+    requested behavior.
+  - Re-run the full checks only when the tree changed after the recorded run (a non-fast-forward
+    merge, a rebase, your own edits), the evidence is missing or its commit does not match, the
+    checks must also pass on another host or OS, or the change is risky code (servers,
+    authentication, deploy path) that warrants an independent run. State which reason applied.
+  - Never repeat a passing run on an unchanged tree "to be sure". Name a flaky test and report
+    it; do not loop the suite.
+  - `bridge-verify` and `bridge-handoff ... --run-checks` always execute the checks. Pass
+    `--run-checks` only when a re-run reason applies; scope, diff, and artifact evidence is
+    collected without it.
+  - Name the owner in the brief ("full checks: run once by <role>, saved to raw-checks.txt").
 - Run tasks in parallel only when allowed-file lists are disjoint and neither needs the other's
   output. Worktrees prevent interference during execution, not merge conflicts.
 - State objective, branch, baseline commit, allowed and forbidden files, expected artifacts,
@@ -400,8 +420,24 @@ an explicit user preference wins but is reported with its quota warning.
 A `bridge-models` helper implements this policy (benchmark sync, `top`,
 `recommend`, `select --class trivial|intermediate|complex|audit|review --host <host>`, local
 `block`/`unblock` records, and a `--local` filter that estimates which open-weight models fit a
-VRAM/RAM budget recorded in a local config). It is not in this public bundle yet because its host
-taxonomy is tied to one setup.
+VRAM/RAM budget recorded in a local config). It is bundled as `scripts/bridge-models` (Python 3
+standard library only; its messages are in Spanish) with its tests (`python3 bridge-models.test.py`).
+
+Adapt it before trusting its answer:
+
+- `scripts/model-channels.json` is an **example map** of one setup. Edit it to the CLIs, plans and
+  quota groups you actually have; a model that is not in the map is never selected, and a channel
+  you do not have must be removed or it will be proposed. Point `BRIDGE_MODELS_CHANNELS` at your
+  own copy to keep it outside the skill folder.
+- `--host` takes the device classes of the original setup: `mac` (also the default when the host
+  is not recognised, so it means "this machine"), `fold` (Termux), `ally` (Windows), `omarchy`
+  (Linux over SSH) and `proxmox` (a homelab node with its own agent). Remote classes use the SSH
+  aliases of that setup; on a single machine use `--host mac`.
+- Quota comes from `agent-usage --json` on the PATH, or from a file with `--usage`. Without a
+  measurement the channel is reported as unknown, which is not free.
+- The delegation history is read from `data/logs/*.md` in the current repository, or from the file
+  named in `BRIDGE_MODELS_LOG`; with no log the ranking uses quota, benchmark and cost only.
+- `select` prints a conditional plan and the command to run. It never launches an agent.
 
 ## Quota inspection
 
@@ -446,6 +482,7 @@ status, diff, and required check results; verify the actual flow before acceptan
 | `bridge-verify` | `--worktree <dir> --brief <file> [--run-checks] [--out <json>] [--verifier <family>]` | Evidence; 0 OK, 1 failed, 2 unverified, 3 usage |
 | `bridge-handoff` | Contract operations described above and in the reference | Persistent state and journal |
 | `agent-usage` | `--json`, channel filters | Usage inspection |
+| `bridge-models` | `select --class <class> --host <host> [--prefer agent[:model]] [--executor agent] [--usage file]`, `top`, `recommend`, `scan`, `block` | Conditional executor / reviewer plan from benchmark, quota and history; never launches agents |
 | `ai`, `tm` | `ai [safe|new|resume|plan|auth] <agent>`, `ai status|sessions|shell`; `tm [text]` | Per-folder tmux station in YOLO mode and a window picker (bash, tmux, fzf) |
 | `claude-auto` | Wrapper with `CLAUDE_AUTO_DRY=1` inspection | Conditional continuation based on history and existing processes |
 

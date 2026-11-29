@@ -50,6 +50,7 @@ ln -s "$HOME/.agents/skills/agent-bridge/scripts/bridge-whoami" "$HOME/.local/bi
 ln -s "$HOME/.agents/skills/agent-bridge/scripts/bridge-verify" "$HOME/.local/bin/bridge-verify"
 ln -s "$HOME/.agents/skills/agent-bridge/scripts/bridge-handoff" "$HOME/.local/bin/bridge-handoff"
 ln -s "$HOME/.agents/skills/agent-bridge/scripts/agent-usage" "$HOME/.local/bin/agent-usage"
+ln -s "$HOME/.agents/skills/agent-bridge/scripts/bridge-models" "$HOME/.local/bin/bridge-models"
 ln -s "$HOME/.agents/skills/agent-bridge/scripts/claude-auto" "$HOME/.local/bin/claude-auto"
 ```
 

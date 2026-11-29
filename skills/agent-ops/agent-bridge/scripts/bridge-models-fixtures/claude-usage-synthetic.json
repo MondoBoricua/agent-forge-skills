@@ -1,0 +1,7 @@
+{
+  "five_hour": null,
+  "seven_day": {"utilization": 37, "resets_at": "2026-11-12T12:00:00Z", "limit_dollars": 200, "used_dollars": 74, "remaining_dollars": 126, "locked_reason": null},
+  "seven_day_opus": null,
+  "seven_day_sonnet": null,
+  "extra_usage": {"is_enabled": false, "utilization": 0, "spend_limit_reached": false}
+}

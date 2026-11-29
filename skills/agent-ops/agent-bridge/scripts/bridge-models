@@ -1,0 +1,2287 @@
+#!/usr/bin/env python3
+"""Cache and query LLMBenchmark.ai; Python standard library only."""
+import argparse
+import base64
+import concurrent.futures
+import datetime as dt
+import http.client
+import json
+import math
+import os
+import platform
+import re
+from pathlib import Path
+import socket
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+SCAN_OUTPUT_ERROR = 'salida no reconocida'
+_PROCESS_SCAN_ATTEMPTED = False
+
+DEFAULT_BASE = 'https://api.llmbenchmark.ai'
+BULK_URL = 'https://llmbenchmark.ai/data/dataset.json'
+USER_AGENT = 'bridge-models/1 (+https://github.com/MondoBoricua)'
+# Métrica vigente en el dataset y nombre viejo en cache/fixtures viejos (si hay).
+METRIC_FALLBACK = dict(livebench_coding='aa_coding_index', livebench_long_agentic='aa_agentic_index',
+                       aa_terminal_bench_4='tbench_4_0_accuracy', aa_frontiercode_2='epoch_frontiercode')
+CATEGORIES = dict(coding='livebench_coding', agentic='livebench_long_agentic',
+                  intelligence='aa_intelligence_index', terminal='aa_terminal_bench_4',
+                  frontiercode='aa_frontiercode_2', speed='or_output_tokens_per_second')
+METRICS = ('aa_intelligence_index', 'livebench_coding', 'livebench_long_agentic',
+           'aa_terminal_bench_4', 'aa_frontiercode_2', 'or_output_tokens_per_second')
+# Listadores de modelos por CLI: argv, parser y prefijos de id opcionales (cursor solo composer-*).
+MODEL_LISTERS = dict(
+    agy=dict(argv=('agy', 'models'), parser='agy_tab', id_prefixes=None),
+    codex=dict(argv=('codex', 'debug', 'models'), parser='codex_json', id_prefixes=None),
+    cursor=dict(argv=('cursor-agent', '--list-models'), parser='cursor_dash', id_prefixes=('composer-',)),
+)
+
+
+def metric_value(metrics, key, fallback=None):
+    """Lee una métrica del row; si falta la nueva, prueba el alias viejo (cache antigua)."""
+    if not isinstance(metrics, dict):
+        return None
+    value = metrics.get(key)
+    if numeric(value):
+        return value
+    if fallback:
+        value = metrics.get(fallback)
+        if numeric(value):
+            return value
+    return None
+
+
+class Failure(Exception):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Failure('argumentos: ' + message, 1)
+
+    def format_help(self):
+        return super().format_help().replace('usage:', 'Uso:').replace(
+            'options:', 'Opciones:').replace('positional arguments:', 'Argumentos:').replace(
+            'show this help message and exit', 'muestra esta ayuda y termina')
+
+
+def locations():
+    cache = Path(os.environ.get('BRIDGE_MODELS_CACHE', '~/.cache/bridge-models')).expanduser()
+    base = os.environ.get('BRIDGE_MODELS_BASE', DEFAULT_BASE).rstrip('/')
+    default = Path(os.path.realpath(__file__)).with_name('model-channels.json')
+    channels = Path(os.environ.get('BRIDGE_MODELS_CHANNELS', str(default))).expanduser()
+    return cache, base, channels
+
+
+def read_json(path):
+    with path.open(encoding='utf-8') as stream:
+        return json.load(stream)
+
+
+def dataset(payload):
+    if not isinstance(payload, dict):
+        raise ValueError('dataset debe ser un objeto')
+    data = payload.get('dataset', payload)
+    if not isinstance(data, dict) or not isinstance(data.get('generatedAt'), str):
+        raise ValueError('dataset sin generatedAt')
+    for key in ('models', 'scores', 'sources'):
+        if not isinstance(data.get(key), list):
+            raise ValueError('dataset sin lista ' + key)
+    if not all(isinstance(row, dict) and isinstance(row.get('id'), str)
+               for row in data['models']):
+        raise ValueError('modelo inválido')
+    for row in data['scores']:
+        if (not isinstance(row, dict) or not isinstance(row.get('modelId'), str)
+                or not isinstance(row.get('metric'), str)
+                or not isinstance(row.get('observedAt'), str)
+                or not numeric(row.get('value'))):
+            raise ValueError('score inválido')
+    return data
+
+
+def numeric(value):
+    return isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def stamp(value):
+    if not isinstance(value, str):
+        raise ValueError('fecha inválida: se esperaba texto ISO 8601')
+    parsed = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
+    return parsed.replace(tzinfo=parsed.tzinfo or dt.timezone.utc).timestamp()
+
+
+def select_metrics(data):
+    selected = {}
+    # Duplicate metrics: newest observedAt wins; same instant -> highest value.
+    # No input model or score is modified.
+    for row in data['scores']:
+        key = (row['modelId'], row['metric'])
+        old = selected.get(key)
+        rank = (stamp(row['observedAt']), row['value'])
+        if old is None or rank > (stamp(old['observedAt']), old['value']):
+            selected[key] = row
+    return selected
+
+
+def fetch(url, timeout, headers=None):
+    request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT, **(headers or {})})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.status, dict(response.headers), response.read()
+
+
+def header(headers, name):
+    return next((v for k, v in headers.items() if k.lower() == name.lower()), None)
+
+
+def http_failure(exc, recommend=False):
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 422:
+            raw = exc.read().decode('utf-8', errors='replace')
+            try:
+                detail = json.loads(raw).get('detail', raw)
+            except (ValueError, AttributeError):
+                detail = raw
+            return Failure('HTTP 422: ' + json.dumps(detail, ensure_ascii=False), 1)
+        if exc.code == 429:
+            return Failure('HTTP 429: Retry-After ' + str(exc.headers.get('Retry-After', 'desconocido')), 2)
+        return Failure(f'HTTP {exc.code}: {exc.reason}', 2)
+    message = 'sin red: usa `bridge-models top`' if recommend else 'sin red: cache viejo conservado'
+    return Failure(message + f' ({exc})', 2)
+
+
+def request(url, timeout, headers=None, recommend=False, allowed_status=()):
+    try:
+        return fetch(url, timeout, headers)
+    except urllib.error.HTTPError as exc:
+        try:
+            if exc.code in allowed_status:
+                return exc.code, dict(exc.headers), exc.read()
+            if exc.code == 304:
+                return 304, dict(exc.headers), b''
+            raise http_failure(exc, recommend) from exc
+        finally:
+            exc.close()
+    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError, http.client.IncompleteRead) as exc:
+        raise http_failure(exc, recommend) from exc
+
+
+def atomic_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(prefix='.' + path.name + '-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(value, stream, ensure_ascii=False, allow_nan=False)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def write_cache_pair(cache, payload, meta):
+    """Export.json es la fuente de verdad del dataset; meta.json solo lleva bookkeeping del fetch."""
+    atomic_json(cache / 'export.json', payload)
+    atomic_json(cache / 'meta.json', meta)
+
+
+def try_write_cache_pair(cache, payload, meta):
+    """Intenta persistir el par; select sigue en memoria si el directorio es de solo lectura."""
+    try:
+        write_cache_pair(cache, payload, meta)
+        return True
+    except OSError:
+        return False
+
+
+def save_meta(cache, meta, required=True):
+    """Persiste meta; con required=False un OSError no tumba select ni sync condicional."""
+    try:
+        atomic_json(cache / 'meta.json', meta)
+        return True
+    except OSError as exc:
+        if required:
+            raise Failure('sin cache válido: no se pudo guardar el refresh; cache viejo conservado (' + str(exc) + ')', 2) from exc
+        return False
+
+
+def read_optional_meta(cache):
+    """Meta malformada o ausente: el export sigue siendo cache válido."""
+    try:
+        meta = read_json(cache / 'meta.json')
+        if not isinstance(meta, dict):
+            return {}
+        if meta.get('fetchedAt'):
+            stamp(meta['fetchedAt'])
+        return meta
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, json.JSONDecodeError):
+        return {}
+
+
+def cached(cache):
+    try:
+        data = dataset(read_json(cache / 'export.json'))
+        select_metrics(data)
+        return data, read_optional_meta(cache)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise Failure(f'sin cache válido: {exc}; usa `bridge-models sync`', 3) from exc
+
+
+def age(meta):
+    if not meta or not meta.get('fetchedAt'):
+        return math.inf
+    try:
+        return max(0, time.time() - stamp(meta['fetchedAt']))
+    except (ValueError, TypeError, OverflowError):
+        return math.inf
+
+
+def refresh_due(meta):
+    """Tras un refresh fallido, esperamos 1 h usando refreshFailedAt sin tocar fetchedAt."""
+    meta = meta or {}
+    failed_at = meta.get('refreshFailedAt')
+    if failed_at:
+        try:
+            return time.time() - stamp(failed_at) > 3600
+        except (ValueError, TypeError, OverflowError):
+            return True
+    # Claves legacy (p. ej. refreshFailed sin timestamp) no retrasan el refresh.
+    return age(meta) > 24 * 3600
+
+
+def scan_age(scan):
+    return max(0, time.time() - stamp(scan['scannedAt']))
+
+
+def sync(cache, base, force=False, persist_required=True):
+    try:
+        old_data, old_meta = cached(cache)
+    except Failure:
+        old_data, old_meta = None, {}
+    if old_data is not None and age(old_meta) < 20 * 3600 and not force:
+        summary = dict(old_meta)
+        summary.pop('generatedAt', None)
+        return dict(message='cache reciente (<20 h), no se descarga',
+                    generatedAt=old_data['generatedAt'], **summary)
+    url = BULK_URL if base == DEFAULT_BASE else base + '/data/dataset.json'
+    headers = {}
+    if old_data is not None and old_meta.get('source') == url and old_meta.get('lastModified'):
+        headers['If-Modified-Since'] = old_meta['lastModified']
+    status, response_headers, raw = request(url, 120, headers)
+    if status == 304:
+        if old_data is None:
+            raise Failure('HTTP 304 sin cache válido', 2)
+        meta = dict(old_meta, fetchedAt=dt.datetime.now(dt.timezone.utc).isoformat())
+        for legacy in ('refreshFailedAt', 'refreshFailed', 'generatedAt'):
+            meta.pop(legacy, None)
+        meta_saved = save_meta(cache, meta, required=persist_required)
+        return dict(message='sin cambios (HTTP 304); datos sin reescribir', data=old_data, meta=meta,
+                    generatedAt=old_data['generatedAt'], meta_save_failed=not meta_saved, **meta)
+    if status != 200:
+        raise Failure(f'HTTP {status}: cache viejo conservado', 2)
+    try:
+        payload = json.loads(raw)
+        data = dataset(payload)
+        select_metrics(data)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise Failure(f'JSON/dataset inválido: cache viejo conservado ({exc})', 2) from exc
+    meta = dict(fetchedAt=dt.datetime.now(dt.timezone.utc).isoformat(),
+                source=url, bytes=len(raw),
+                rateLimitRemaining=header(response_headers, 'X-RateLimit-Remaining'),
+                lastModified=header(response_headers, 'Last-Modified'))
+    for legacy in ('refreshFailedAt', 'refreshFailed', 'generatedAt'):
+        meta.pop(legacy, None)
+    if persist_required:
+        try:
+            write_cache_pair(cache, payload, meta)
+        except OSError as exc:
+            raise Failure('sin cache válido: no se pudo guardar el refresh; cache viejo conservado (' + str(exc) + ')', 2) from exc
+    else:
+        try_write_cache_pair(cache, payload, meta)
+    return dict(message=f'sync: {len(data["models"])} modelos, {len(data["scores"])} scores',
+                data=data, meta=meta, generatedAt=data['generatedAt'], **meta)
+
+
+def load_data(cache, base, auto=False, no_sync=False):
+    try:
+        data, meta = cached(cache)
+    except Failure:
+        if not auto or no_sync:
+            raise
+        sync(cache, base)
+        return cached(cache)
+    if auto and not no_sync and age(meta) > 24 * 3600:
+        sync(cache, base)
+        return cached(cache)
+    return data, meta
+
+
+def brief_sync_error(exc):
+    msg = str(exc).strip()
+    return msg.split(':', 1)[0].strip() if ':' in msg else msg[:48]
+
+
+def dataset_age_seconds(data):
+    try:
+        return max(0, time.time() - stamp(data['generatedAt']))
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return math.inf
+
+
+def select_load_data(cache, base, no_sync=False):
+    warnings = []
+
+    def finish(data, meta):
+        # La edad del benchmark sale del export, no del meta del fetch.
+        if dataset_age_seconds(data) > 7 * 86400:
+            warnings.append('benchmark con más de 7 días (' + str(data.get('generatedAt', 'desconocida')) + ')')
+        return data, meta, warnings
+
+    try:
+        data, meta = cached(cache)
+    except Failure:
+        if no_sync:
+            raise
+        try:
+            fresh = sync(cache, base, persist_required=False)
+        except Failure:
+            raise
+        return finish(fresh['data'], fresh['meta'])
+    if not no_sync and refresh_due(meta):
+        snapshot_meta, snapshot_data = dict(meta), data
+        try:
+            fresh = sync(cache, base, persist_required=False)
+            data, meta = fresh['data'], fresh['meta']
+            if fresh.get('meta_save_failed'):
+                warnings.append('benchmark sin refrescar (meta no guardado); datos de hace '
+                                + str(round(age(snapshot_meta) / 3600, 1)) + ' h')
+        except Exception as exc:
+            warnings.append('benchmark sin refrescar (' + brief_sync_error(exc) + '); datos de hace '
+                            + str(round(age(snapshot_meta) / 3600, 1)) + ' h')
+            failed_meta = dict(snapshot_meta,
+                               refreshFailedAt=dt.datetime.now(dt.timezone.utc).isoformat())
+            try:
+                atomic_json(cache / 'meta.json', failed_meta)
+            except OSError:
+                pass
+            data, meta = snapshot_data, snapshot_meta
+    return finish(data, meta)
+
+
+def load_channels(path):
+    try:
+        mapping = read_json(path)['models']
+        if not isinstance(mapping, dict):
+            raise ValueError('models debe ser un objeto')
+        for model_id, entries in mapping.items():
+            if not isinstance(entries, list):
+                raise ValueError('canales deben ser una lista: ' + model_id)
+            for entry in entries:
+                if not all(isinstance(entry.get(k), str) for k in ('cli', 'id', 'role')):
+                    raise ValueError('canal inválido: ' + model_id)
+        return mapping
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise Failure(f'mapa de canales inválido {path}: {exc}', 1) from exc
+
+
+def channel_text(entries):
+    return ' '.join(f'({e["cli"]}:{e["id"]} avoid)' if e['role'] == 'avoid'
+                    else f'{e["cli"]}:{e["id"]}' for e in entries) or '-'
+
+
+def recommendation_channels(slug, channels):
+    # Recommend uses slugs, while export/map use provider/model IDs.
+    entries = [entry for model_id, rows in channels.items()
+               if model_id.rsplit('/', 1)[-1].replace('.', '-') == slug for entry in rows]
+    return channel_text(entries)
+
+
+def model_rows(data, channels):
+    metrics = select_metrics(data)
+    rows = []
+    for model in data['models']:
+        values = {metric: row['value'] for (model_id, metric), row in metrics.items()
+                  if model_id == model['id']}
+        rows.append(dict(model, metrics=values, canal=channel_text(channels.get(model['id'], []))))
+    return rows
+
+
+def ours_rows(data, channels):
+    indexed = {row['id']: row for row in model_rows(data, channels)}
+    rows = [indexed.get(key, dict(id=key, name=key, metrics={}, canal=channel_text(entries)))
+            for key, entries in channels.items()]
+    # Orden por score agentic: nombre nuevo del dataset, con fallback al índice AA viejo.
+    agentic = lambda row: metric_value(row['metrics'], 'livebench_long_agentic', 'aa_agentic_index')
+
+    def agentic_sort(row):
+        score = agentic(row)
+        if not numeric(score):
+            return (1, 0, row['id'])  # sin métrica va al final
+        if score > 0:
+            return (0, -score, row['id'])
+        return (0, 0, row['id'])  # cero válido: encima de missing, debajo de positivo
+
+    return sorted(rows, key=agentic_sort)
+
+
+def top_rows(data, channels, category, only_ours=False, limit=10):
+    if category not in CATEGORIES:
+        raise Failure('categoría desconocida; válidas: ' + ', '.join(CATEGORIES), 1)
+    metric = CATEGORIES[category]
+    fallback = METRIC_FALLBACK.get(metric)
+    rows = [dict(row, value=metric_value(row['metrics'], metric, fallback)) for row in model_rows(data, channels)
+            if numeric(metric_value(row['metrics'], metric, fallback)) and (not only_ours or row['id'] in channels)]
+    return sorted(rows, key=lambda row: (-row['value'], row['id']))[:limit]
+
+
+def find_model(data, channels, query, all_metrics=False):
+    rows = model_rows(data, channels)
+    exact = [row for row in rows if query.lower() in
+             (row['id'].lower(), row['id'].rsplit('/', 1)[-1].lower())]
+    matches = exact or [row for row in rows if query.lower() in row['id'].lower()
+                       or query.lower() in row.get('name', '').lower()]
+    if len(matches) != 1:
+        ids = ', '.join(row['id'] for row in matches) or '(ninguno)'
+        raise Failure('coincidencias: ' + ids, 1)
+    model = matches[0]
+    metrics = {k: v for k, v in model['metrics'].items()
+               if all_metrics or 'index' in k or any(t in k for t in ('coding', 'code', 'terminal', 'tbench',
+                                                                        'tokens_per_second', 'agentic'))}
+    return dict(model, metrics=metrics)
+
+
+def recommend(base, args):
+    local = getattr(args, 'local', False)
+    params = dict(task=args.task, top_k=max(args.top, 10) if local else args.top,
+                  open_weights_only=str(args.open_weights or local).lower())
+    if args.max_out is not None:
+        params['max_output_price_per_m'] = args.max_out
+    if args.min_ctx is not None:
+        params['min_context_tokens'] = args.min_ctx
+    url = base + '/v1/recommend?' + urllib.parse.urlencode(params)
+    status, headers, raw = request(url, 30, recommend=True)
+    if status != 200:
+        raise Failure(f'HTTP {status}', 2)
+    try:
+        result = json.loads(raw)
+        if not isinstance(result, dict) or not isinstance(result.get('recommendations'), list):
+            raise ValueError('falta recommendations')
+        for row in result['recommendations']:
+            if not isinstance(row, dict) or not all(k in row for k in ('model', 'slug', 'category_score')):
+                raise ValueError('recomendación inválida')
+        return result
+    except (ValueError, TypeError) as exc:
+        raise Failure(f'JSON inválido en recommend: {exc}', 2) from exc
+
+
+def text(value):
+    if value is None:
+        return ''
+    if isinstance(value, float):
+        return f'{value:.4f}'.rstrip('0').rstrip('.')
+    return str(value)
+
+
+def table(headers, rows):
+    cells = [[text(value) for value in row] for row in [headers, *rows]]
+    widths = [max(len(row[i]) for row in cells) for i in range(len(headers))]
+    for row in cells:
+        print('  '.join(value.ljust(widths[i]) for i, value in enumerate(row)).rstrip())
+
+
+def price(row, side):
+    return (row.get('pricing') or {}).get(side + 'PerM')
+
+
+def render_models(command, result):
+    if command == 'ours':
+        table(['modelo', 'canales', '$in/M', '$out/M', 'ctx', *METRICS],
+              [[r['id'], r['canal'], price(r, 'input'), price(r, 'output'), r.get('contextLength'),
+                *[metric_value(r['metrics'], m, METRIC_FALLBACK.get(m)) for m in METRICS]] for r in result])
+    elif command == 'top':
+        table(['#', 'modelo', 'valor', '$out/M', 'canal'],
+              [[i, r['id'], r['value'], price(r, 'output'), r['canal']] for i, r in enumerate(result, 1)])
+    elif command == 'show':
+        fields = [(k, result.get(k)) for k in ('name', 'id', 'provider', 'contextLength', 'releasedAt')]
+        fields += [('knowledgeCutoff', (result.get('profile') or {}).get('knowledgeCutoff')),
+                   ('$in/M', price(result, 'input')), ('$out/M', price(result, 'output'))]
+        if 'params' in result:
+            fields += [('params', result['params']), ('Q4/Q8 GB', size_text(result['q4_gb']) + '/' + size_text(result['q8_gb'])),
+                       ('cabe', result['cabe'] + (' (lento)' if result['cabe'] == 'gpu+ram' else '')),
+                       ('ollama', result['ollama']), ('gguf', result['gguf'])]
+        table(['campo / métrica', 'valor'], fields + sorted(result['metrics'].items()))
+
+
+def render_recommend(result, channels):
+    table(['#', 'modelo', 'board', 'score', '$in/M', '$out/M', 'ctx', 'canal'],
+          [[i, r['model'], r.get('board'), r['category_score'], r.get('input_price_per_m'),
+            r.get('output_price_per_m'), r.get('context_tokens'),
+            recommendation_channels(r['slug'], channels)] for i, r in enumerate(result['recommendations'], 1)])
+    if result['recommendations']:
+        print(result['recommendations'][0].get('why', ''))
+
+
+def cache_status(cache, meta, data, channel_path, channels):
+    ids = {row['id'] for row in data['models']}
+    missing = sorted(set(channels) - ids)
+    return dict(meta, generatedAt=data['generatedAt'], ageHours=round(age(meta) / 3600, 3),
+                cache=str(cache / 'export.json'), cacheBytes=(cache / 'export.json').stat().st_size,
+                channels=str(channel_path.resolve()), missingCount=len(missing), missingIds=missing)
+
+
+def positive(value):
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError('debe ser positivo')
+    return parsed
+
+
+def nonnegative(value):
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < 0:
+        raise argparse.ArgumentTypeError('debe ser finito y no negativo')
+    return parsed
+
+
+def parser():
+    root = Parser(usage='bridge-models <sync|recommend|ours|top|show|status|select|scan|block|unblock> ...',
+                  description='Consulta benchmarks de modelos de LLMBenchmark.ai sin claves.')
+    root.add_argument('--json', action='store_true', help='salida JSON cruda')
+    commands = root.add_subparsers(dest='command', required=True, title='Comandos')
+    descriptions = dict(sync='refresca el cache', recommend='recomienda en vivo para una tarea',
+                        ours='modelos de nuestros canales', top='ranking local por categoría',
+                        show='ficha local de un modelo', status='estado del cache y del mapa',
+                        select='elige ejecutor y revisor con cuota local; no lanza agentes',
+                        scan='lista modelos de los CLIs y detecta ids sin mapa',
+                        block='registra un bloqueo de cuota local', unblock='retira un bloqueo local explícitamente')
+    subs = {}
+    for name, description in descriptions.items():
+        sub = commands.add_parser(name, help=description, description=description)
+        sub.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='salida JSON cruda')
+        subs[name] = sub
+    subs['sync'].add_argument('--force', action='store_true', help='consulta aunque el cache tenga menos de 20 h')
+    subs['scan'].add_argument('--force', action='store_true', help='vuelve a ejecutar los listadores aunque el scan sea reciente')
+    rec = subs['recommend']
+    rec.add_argument('task', help='tarea a resolver')
+    rec.add_argument('--max-out', type=nonnegative, help='precio máximo por millón de tokens de salida')
+    rec.add_argument('--min-ctx', type=positive, help='contexto mínimo en tokens')
+    rec.add_argument('--open-weights', action='store_true', help='solo pesos abiertos')
+    rec.add_argument('--top', type=positive, choices=range(1, 11), default=3, help='número de resultados (1-10)')
+    subs['top'].add_argument('category', help='categoría: ' + ', '.join(CATEGORIES))
+    subs['top'].add_argument('--ours', action='store_true', help='solo modelos del mapa')
+    subs['top'].add_argument('--top', type=positive, default=10, help='número de resultados')
+    for name in ('ours', 'top'):
+        subs[name].add_argument('--no-sync', action='store_true', help=('no refrescar dataset ni cache HF/registro/Ollama' if name == 'top'
+                    else 'no refrescar cache ausente o de más de 24 h'))
+    subs['show'].add_argument('query', help='id o parte del nombre/id')
+    subs['show'].add_argument('--all', action='store_true', help='mostrar todas las métricas')
+    for name in ('block', 'unblock'):
+        subs[name].add_argument('target', help='canal:modelo concreto del mapa')
+    subs['block'].add_argument('--until', required=True, help='reinicio ISO con zona horaria')
+    subs['block'].add_argument('--reason', required=True, help='motivo observado, p. ej. quota reached')
+    selection_flags(subs['select'])
+    local_flags(subs)
+    return root
+
+
+# Bits per weight: calibrated against the four supplied Ollama measurements.
+# Reference quantization table: https://github.com/ggml-org/llama.cpp
+# and https://github.com/ggml-org/llama.cpp/tree/master/tools/quantize
+# Decimal GB, including 15% runtime/KV allowance plus 1 GB; not a load guarantee.
+BPW = {'Q4_K_M': 5.0, 'Q6_K': 6.9, 'Q8_0': 8.5, 'MXFP4': 5.3, 'F16': 16}
+REQUEST_LIMITS = {'hf': 120, 'gguf': 40, 'registry': 30}
+LOCAL_DEFAULT = dict(name='Local Ollama', ollama_host='http://127.0.0.1:11434',
+                     vram_gb=[24, 24], ram_gb=76, usable_vram_fraction=.9,
+                     offload_ram_fraction=.6, ollama_name_overrides={})
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def warning(message):
+    print('Aviso: ' + message, file=sys.stderr)
+
+
+def load_local(path):
+    try:
+        config = dict(LOCAL_DEFAULT, **read_json(path).get('local', {}))
+        config['ollama_host'] = os.environ.get('OLLAMA_HOST', config['ollama_host']).rstrip('/')
+        if '://' not in config['ollama_host']:
+            config['ollama_host'] = 'http://' + config['ollama_host']
+        if (urllib.parse.urlsplit(config['ollama_host']).scheme not in ('http', 'https')
+                or not urllib.parse.urlsplit(config['ollama_host']).hostname):
+            raise ValueError('ollama_host debe usar HTTP(S)')
+        if (not isinstance(config['vram_gb'], list) or not config['vram_gb'] or
+                not all(numeric(v) and v >= 0 for v in config['vram_gb']) or
+                not numeric(config['ram_gb']) or config['ram_gb'] < 0):
+            raise ValueError('VRAM/RAM inválida')
+        for key in ('usable_vram_fraction', 'offload_ram_fraction'):
+            if not numeric(config[key]) or not 0 <= config[key] <= 1:
+                raise ValueError(key + ' debe estar entre 0 y 1')
+        overrides = config['ollama_name_overrides']
+        if not isinstance(overrides, dict) or not all(v is None or isinstance(v, str) for v in overrides.values()):
+            raise ValueError('overrides inválidos')
+        return config
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        raise Failure(f'config local inválida: {exc}', 1) from exc
+
+
+def local_options(config, args):
+    updates = {}
+    if getattr(args, 'vram', None) is not None:
+        updates['vram_gb'] = [args.vram]
+    if getattr(args, 'ram', None) is not None:
+        updates['ram_gb'] = args.ram
+    return dict(config, **updates)
+
+
+def name_params(name):
+    # Match total before active count; support decimal B/T and N x B experts.
+    total = re.search(r'(?i)(?<![a-z0-9.])(?:(\d+)x)?(\d+(?:\.\d+)?)([bt])(?=$|[^a-z0-9])', name)
+    active = re.search(r'(?i)(?:^|[-_])a(\d+(?:\.\d+)?)([bt])(?=$|[^a-z0-9])', name)
+    def count(match, value, unit):
+        return float(match.group(value)) * (1e12 if match.group(unit).lower() == 't' else 1e9)
+    params = count(total, 2, 3) * int(total.group(1) or 1) if total else None
+    return params, count(active, 1, 2) if active else None
+
+
+def hf_params(payload, name):
+    fallback, active = name_params(name)
+    tensors = payload.get('safetensors') or {}
+    if not isinstance(tensors, dict):
+        raise ValueError('safetensors debe ser un objeto')
+    total = tensors.get('total')
+    return (total if numeric(total) and total > 0 else fallback), active
+
+
+def weight_gb(params, quant):
+    return None if params is None else params * BPW[quant] / 8e9
+
+
+def memory_gb(params, quant):
+    weights = weight_gb(params, quant)
+    return None if weights is None else weights * 1.15 + 1
+
+
+def fit(gb, config):
+    if gb is None:
+        return '?'
+    gpu = sum(config['vram_gb']) * config['usable_vram_fraction']
+    if gb <= gpu:
+        return 'gpu'
+    return 'gpu+ram' if gb <= gpu + config['ram_gb'] * config['offload_ram_fraction'] else 'no'
+
+
+def optional_cache(path):
+    try:
+        value = read_json(path)
+        if not isinstance(value, dict):
+            raise ValueError('se esperaba un objeto')
+        return value
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        warning(f'cache auxiliar inválido {path.name}: {exc}')
+        return {}
+
+
+def fresh(entry, seconds):
+    try:
+        return isinstance(entry, dict) and age(entry) < seconds
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return False
+
+
+def local_context(cache, config, no_sync=False):
+    return dict(cache=cache, config=config, no_sync=no_sync, hf_count=0, gguf_count=0, registry_count=0,
+                hf=optional_cache(cache / 'hf.json'),
+                registry=optional_cache(cache / 'ollama-registry.json'), warned=set())
+
+
+def auxiliary_request(ctx, kind, url):
+    limit = REQUEST_LIMITS[kind]
+    key = kind + '_count'
+    if ctx['no_sync']:
+        return None
+    if ctx[key] >= limit:
+        if kind not in ctx['warned']:
+            warning(f'límite de {limit} peticiones {kind}; resto desconocido (?)')
+            ctx['warned'].add(kind)
+        return None
+    ctx[key] += 1
+    try:
+        status, _, raw = request(url, 3, allowed_status=(404,))
+        return status, json.loads(raw) if status == 200 else None
+    except (Failure, ValueError, TypeError) as exc:
+        warning(f'{kind}: {url}: {exc}')
+        return None
+
+
+def matching_gguf_repos(results, hfid):
+    target = normalized(hfid.rsplit('/', 1)[-1])
+    found = []
+    for repo in results:
+        if not isinstance(repo, dict) or not isinstance(repo.get('id'), str):
+            continue
+        bases = [t.split(':')[-1].lower() for t in repo.get('tags', [])
+                 if isinstance(t, str) and t.startswith('base_model:')]
+        exact_name = normalized(repo['id'].rsplit('/', 1)[-1]).startswith(target + 'gguf')
+        if hfid.lower() in bases or (not bases and exact_name):
+            found.append(repo['id'])
+    return found[:3]
+
+
+def hf_info(ctx, row, include_gguf=True):
+    hfid = row.get('huggingFaceId')
+    total, active = name_params(hfid or row['id'])
+    old = ctx['hf'].get(hfid, {})
+    info = {**dict(params_total=total, params_active=active, gguf_repos=None), **old}
+    if hfid and not ctx['no_sync'] and not fresh(old, 7 * 86400):
+        url = 'https://huggingface.co/api/models/' + urllib.parse.quote(hfid, safe='/')
+        response = auxiliary_request(ctx, 'hf', url)
+        if response and response[0] in (200, 404):
+            if response[0] == 200 and isinstance(response[1], dict):
+                try:
+                    total, active = hf_params(response[1], hfid)
+                    info.update(params_total=total, params_active=active)
+                except ValueError as exc:
+                    warning(f'HF {hfid}: {exc}; parámetros del nombre')
+            if old.get('gguf_repos') is not None:
+                info.setdefault('ggufFetchedAt', old.get('fetchedAt'))
+            info['fetchedAt'] = now()
+            ctx['hf'][hfid] = dict(info)
+            atomic_json(ctx['cache'] / 'hf.json', ctx['hf'])
+    return gguf_info(ctx, row, info) if include_gguf else info
+
+
+def gguf_info(ctx, row, info):
+    hfid = row.get('huggingFaceId')
+    old = dict(info)
+    dated = dict(fetchedAt=info.get('ggufFetchedAt', info.get('fetchedAt')))
+    if (not hfid or ctx['no_sync'] or
+            (info.get('gguf_repos') is not None and fresh(dated, 7 * 86400))):
+        return old
+    query = urllib.parse.urlencode(dict(search=hfid.rsplit('/', 1)[-1] + ' GGUF', limit=5, sort='downloads'))
+    search = auxiliary_request(ctx, 'gguf', 'https://huggingface.co/api/models?' + query)
+    if search and search[0] == 200 and isinstance(search[1], list):
+        old.update(gguf_repos=matching_gguf_repos(search[1], hfid), ggufFetchedAt=now())
+        ctx['hf'][hfid] = dict(old)
+        atomic_json(ctx['cache'] / 'hf.json', ctx['hf'])
+    return old
+
+
+def registry_info(ctx, name):
+    old = ctx['registry'].get(name)
+    if fresh(old, 7 * 86400) or ctx['no_sync']:
+        return old
+    family, tag = name.rsplit(':', 1)
+    url = 'https://registry.ollama.ai/v2/library/' + urllib.parse.quote(family, safe='/')
+    response = auxiliary_request(ctx, 'registry', url + '/manifests/' + urllib.parse.quote(tag, safe=''))
+    if response is None:
+        return None
+    status, payload = response
+    if status not in (200, 404):
+        warning(f'registro: HTTP {status} para {name}')
+        return None
+    layers = payload.get('layers', []) if isinstance(payload, dict) else []
+    sizes = [r.get('size') for r in layers if isinstance(r, dict) and
+             str(r.get('mediaType', '')).endswith('.model')]
+    if status == 200 and (not sizes or not all(numeric(v) and v > 0 for v in sizes)):
+        warning(f'manifiesto inválido para {name}: falta capa model')
+        return None
+    info = dict(status=status, download_bytes=sum(sizes) if sizes else None, fetchedAt=now())
+    ctx['registry'][name] = info
+    atomic_json(ctx['cache'] / 'ollama-registry.json', ctx['registry'])
+    return info
+
+
+def pulled_models(payload):
+    return [r for r in payload.get('models', []) if isinstance(r, dict) and
+            isinstance(r.get('name'), str) and ':cloud' not in r['name'].lower() and
+            not r.get('remote_host') and not r.get('remote_model') and
+            not r['name'].lower().endswith('-cloud') and numeric(r.get('size')) and r['size'] > 0]
+
+
+def local_snapshot(ctx):
+    host = ctx['config']['ollama_host']
+    old = optional_cache(ctx['cache'] / 'ollama-local.json')
+    if old.get('host') == host and (fresh(old, 3600) or ctx['no_sync']):
+        return old
+    if ctx['no_sync']:
+        return {}
+    try:
+        status, _, raw = request(host + '/api/tags', 3)
+        payload = json.loads(raw)
+        if status != 200 or not isinstance(payload, dict) or not isinstance(payload.get('models'), list):
+            raise ValueError('respuesta /api/tags inválida')
+        snapshot = dict(payload, host=host, fetchedAt=now())
+        atomic_json(ctx['cache'] / 'ollama-local.json', snapshot)
+        return snapshot
+    except (Failure, ValueError, TypeError) as exc:
+        warning(f'Ollama {host} no disponible (3 s): {exc}; sin pulled')
+        return {}
+
+
+def normalized(value):
+    return re.sub(r'[^a-z0-9]', '', value.lower())
+
+
+def ollama_names(row, config):
+    model_id = row['id'].lower()
+    overrides = config['ollama_name_overrides']
+    if model_id in overrides:
+        name = overrides[model_id]
+        if name is None:
+            return []
+        name = name if ':' in name else name + ':latest'
+    else:
+        slug = model_id.rsplit('/', 1)[-1]
+        match = re.search(r'-(\d+(?:\.\d+)?)[bt](?:-|$)', slug)
+        family = slug[:match.start()] if match else slug
+        family = re.sub(r'(?<=[a-z])-(?=\d)', '', family)
+        size = float(match.group(1)) * (1000 if slug[match.end(1)] == 't' else 1) if match else None
+        name = family + (f':{size:g}b' if size is not None else ':latest')
+    return [name]
+
+
+def match_pulled(row, params, models):
+    slug = (row.get('huggingFaceId') or row['id']).rsplit('/', 1)[-1]
+    size = re.search(r'(?i)-\d+(?:\.\d+)?[bt](?:-|$)', slug)
+    family = normalized(slug[:size.start()] if size else slug)
+    if not params or not family:
+        return None
+    for model in models:
+        details = model.get('details') or {}
+        count, _ = name_params(details.get('parameter_size', ''))
+        identity = normalized(model['name'] + ' ' + str(details.get('family', '')))
+        if count and abs(count / params - 1) <= .05 and family in identity:
+            return model
+    return None
+
+
+def size_text(value):
+    return '?' if value is None else f'{value:.1f}'
+
+
+def params_text(total, active):
+    if total is None:
+        return '?'
+    label = f'{total / 1e9:.1f}'.removesuffix('.0') + 'B'
+    return label + (f'/A{active / 1e9:g}B' if active else '')
+
+
+def local_annotation(ctx, row, models, info=None):
+    info = hf_info(ctx, row) if info is None else info
+    total, active = info.get('params_total'), info.get('params_active')
+    q4, q8 = memory_gb(total, 'Q4_K_M'), memory_gb(total, 'Q8_0')
+    pulled = match_pulled(row, total, models)
+    ollama = '-'
+    if pulled:
+        quant = (pulled.get('details') or {}).get('quantization_level', '?')
+        variant = ' (variante)' if any(t in pulled['name'].lower() for t in
+                                     ('abliterated', 'uncensored', 'hf.co/')) else ''
+        ollama = f'pulled:{pulled["name"]}{variant} ({quant}, {pulled["size"] / 1e9:.1f} GB)'
+    else:
+        for name in ollama_names(row, ctx['config']):
+            entry = registry_info(ctx, name)
+            if entry and entry['status'] == 200:
+                gb = entry['download_bytes'] / 1e9
+                expected = weight_gb(total, 'Q4_K_M')
+                mismatch = expected is not None and not .3 * expected <= gb <= 2 * expected
+                ollama = (f'lib?:{name} {gb:.1f} GB (tamaño no cuadra)' if mismatch
+                          else f'lib:{name} {gb:.1f} GB')
+                break
+            if entry is None:
+                ollama = '?'
+    repos = info.get('gguf_repos')
+    gguf = '?' if repos is None else ('sí (' + repos[0] + ')' if repos else 'no')
+    return dict(row, params=params_text(total, active), params_total=total, params_active=active,
+                q4_gb=q4, q8_gb=q8, cabe=fit(q4, ctx['config']), ollama=ollama, gguf=gguf)
+
+
+def local_rows(rows, ctx, limit, all_sizes=False):
+    models = pulled_models(local_snapshot(ctx))
+    selected, rejected = [], []
+    ctx.update(candidates=len(rows), unknown=0, nearest=[])
+    for row in sorted(rows, key=lambda r: (-r['value'], r['id'])):
+        total, active = name_params(row.get('huggingFaceId') or row['id'])
+        provisional = dict(params_total=total, params_active=active, gguf_repos=None)
+        provisional.update(ctx['hf'].get(row.get('huggingFaceId'), {}))
+        if not all_sizes and fit(memory_gb(provisional['params_total'], 'Q4_K_M'), ctx['config']) == 'no':
+            rejected.append(dict(row, **provisional))
+            continue
+        info = hf_info(ctx, row, include_gguf=False)
+        if not all_sizes and info['params_total'] is None:
+            ctx['unknown'] += 1
+            continue
+        if not all_sizes and fit(memory_gb(info['params_total'], 'Q4_K_M'), ctx['config']) == 'no':
+            rejected.append(dict(row, **info))
+            continue
+        selected.append(local_annotation(ctx, row, models, gguf_info(ctx, row, info)))
+        if len(selected) >= limit:
+            break
+    ctx['nearest'] = sorted(rejected, key=lambda r: r['params_total'])[:3]
+    return selected
+
+
+def local_summary(rows, ctx, metric):
+    if ctx.get('unknown'):
+        print(f'{ctx["unknown"]} modelos sin datos de tamaño (HF): repite sin --no-sync o sube el límite')
+    if rows:
+        return
+    config = ctx['config']
+    nearest = '; '.join(f'{r["id"]} ({params_text(r["params_total"], r.get("params_active"))}, '
+                        f'Q4 {size_text(memory_gb(r["params_total"], "Q4_K_M"))} GB)'
+                        for r in ctx.get('nearest', [])) or 'sin datos de tamaño'
+    print(f'0 de {ctx["candidates"]} candidatos open-weight con {metric} caben en '
+          f'{sum(config["vram_gb"]):g} GB (+{config["ram_gb"]:g} GB offload); '
+          f'los más cercanos: {nearest}; prueba --all-sizes')
+
+
+def render_local(rows):
+    table(['#', 'modelo', 'valor/score', 'params', 'Q4 GB', 'Q8 GB', 'cabe', 'ollama', 'gguf', 'canal'],
+          [[i, r['id'], r['value'], r['params'], size_text(r['q4_gb']), size_text(r['q8_gb']),
+            r['cabe'] + (' (lento)' if r['cabe'] == 'gpu+ram' else ''), r['ollama'], r['gguf'], r['canal']]
+           for i, r in enumerate(rows, 1)])
+
+
+def local_status(cache, config):
+    snapshot = local_snapshot(local_context(cache, config))
+    valid = snapshot.get('host') == config['ollama_host'] and fresh(snapshot, 3600)
+    ages = {}
+    for filename in ('hf.json', 'ollama-registry.json'):
+        entries = optional_cache(cache / filename)
+        dated = [age(e) for e in entries.values() if isinstance(e, dict) and fresh(e, float('inf'))]
+        ages[filename + '_age_hours'] = round(max(dated) / 3600, 3) if dated else None
+    return dict(name=config['name'], vram_gb=config['vram_gb'], ram_gb=config['ram_gb'],
+                ollama_host=config['ollama_host'], reachable='sí (snapshot <1 h)' if valid else 'no',
+                pulled=len(pulled_models(snapshot)) if valid else None, **ages)
+
+
+def local_recommend(result, args, cache, channels, channel_path):
+    try:
+        data, _ = cached(cache)
+        known = model_rows(data, channels)
+    except Failure:
+        known = []
+        warning('sin dataset para cruzar huggingFaceId; usa sync')
+    rows = []
+    for rec in result['recommendations']:
+        if rec.get('open_weights') is False:
+            continue
+        slug = normalized(rec['slug'])
+        matches = [r for r in known if slug in (normalized(r.get('slug', '')),
+                   normalized(r['id'].rsplit('/', 1)[-1]))]
+        model = matches[0] if len(matches) == 1 else dict(id=rec['slug'],
+                  canal=recommendation_channels(rec['slug'], channels))
+        rows.append(dict(model, value=rec['category_score'], why=rec.get('why', '')))
+    ctx = local_context(cache, local_options(load_local(channel_path), args), args.no_sync)
+    rows = local_rows(rows, ctx, args.top, args.all_sizes)
+    if not args.json:
+        render_local(rows)
+        local_summary(rows, ctx, 'category_score')
+        first_fit = next((r for r in rows if r['cabe'] in ('gpu', 'gpu+ram')), None)
+        if first_fit:
+            print(first_fit['why'])
+    return dict(result, recommendations=rows)
+
+
+def local_flags(subs):
+    for name in ('top', 'recommend'):
+        sub = subs[name]
+        sub.add_argument('--local', action='store_true', help='pesos abiertos que caben (estimación); límites: 120 fichas HF, 40 búsquedas GGUF, 30 manifiestos por invocación')
+        sub.add_argument('--vram', type=nonnegative, help='VRAM total en GB; requiere --local')
+        sub.add_argument('--ram', type=nonnegative, help='RAM en GB; requiere --local')
+        sub.add_argument('--all-sizes', action='store_true', help='incluye modelos que no caben; requiere --local')
+    subs['recommend'].add_argument('--no-sync', action='store_true', help='solo cache HF/registro/Ollama; recommend sigue en vivo')
+
+
+
+def detect_local_host():
+    """Host local detectado (override tests: BRIDGE_MODELS_LOCAL_HOST)."""
+    override = os.environ.get('BRIDGE_MODELS_LOCAL_HOST', '').strip().lower()
+    if override in ('mac', 'fold', 'ally', 'omarchy', 'proxmox'):
+        return override
+    if os.environ.get('TERMUX_VERSION') or 'com.termux' in os.environ.get('PREFIX', ''):
+        return 'fold'
+    system = platform.system().lower()
+    if system == 'darwin':
+        return 'mac'
+    if system == 'windows':
+        return 'ally'
+    if system == 'linux' and os_release_id() == 'omarchy':
+        return 'omarchy'
+    return None
+
+
+def os_release_id():
+    """ID de /etc/os-release (vacío si no se puede leer)."""
+    try:
+        for line in Path('/etc/os-release').read_text().splitlines():
+            if line.startswith('ID='):
+                return line[3:].strip().strip('\'"').lower()
+    except (OSError, UnicodeError):
+        pass
+    return ''
+
+
+def default_select_host():
+    return detect_local_host() or 'mac'
+
+
+def ssh_bin():
+    """Ruta de ssh: en macOS evitar el wrapper de kitty si existe /usr/bin/ssh."""
+    mac_path = Path('/usr/bin/ssh')
+    if mac_path.is_file():
+        return str(mac_path)
+    found = shutil.which('ssh')
+    return found or 'ssh'
+
+
+def selection_flags(sub):
+    sub.add_argument('--class', dest='task_class', required=True,
+                     choices=('trivial', 'intermediate', 'complex', 'audit', 'review'))
+    sub.add_argument('--host', choices=('mac', 'fold', 'ally', 'omarchy', 'proxmox'), default=default_select_host())
+    sub.add_argument('--prefer', help='preferencia explícita agente[:modelo]; avisa si supera filtros')
+    sub.add_argument('--usage', help='agent-usage texto/JSON, archivo o -; por defecto consulta en el host')
+    sub.add_argument('--executor', help='ejecutor existente; elige un revisor de otro canal')
+    sub.add_argument('--separable', action='store_true', help='subtarea trivial separable: Haiku en sesión Claude')
+    sub.add_argument('--claude-mode', choices=('subagent', 'external'), default='subagent',
+                     help='subagent: Agent dentro de Claude Code en Mac; external: claude -p, exige cuota')
+    sub.add_argument('--justify', nargs='?', const='complejidad justificada explícitamente',
+                     help='justificación para Opus/Fable; opcionalmente un motivo')
+    sub.add_argument('--homelab', action='store_true', help='tarea del nodo homelab: implica --host proxmox')
+    sub.add_argument('--availability', choices=('cipher=up', 'cipher=down', 'cipher=unknown'),
+                     default='cipher=unknown', help='estado declarado, no ejecuta chequeos de disponibilidad')
+    sub.add_argument('--no-sync', action='store_true', help='no refrescar dataset de más de 24 h')
+
+
+def agent_name(value):
+    return {'claude code': 'claude', 'zcode': 'zai', 'claude-zai': 'zai', 'hermes': 'cipher'}.get(
+        value.strip().lower(), value.strip().lower())
+
+
+def legacy_bucket(agent, window):
+    # Old tables have no provider-independent bucket field; infer only documented categories.
+    if agent == 'agy':
+        return window.split(' · ', 1)[0] if ' · ' in window else None
+    if agent == 'cursor':
+        return window if window in ('Included', 'Auto', 'API') else None
+    if agent == 'codex':
+        return 'codex'
+    if agent == 'claude':
+        return {'7 días': 'seven_day', '5 horas': 'five_hour'}.get(window)
+    if agent == 'copilot':
+        return 'premium_interactions'
+    return None
+
+
+def parse_usage(raw):
+    """Accept uniform JSON/table plus old snapshots; never turn provider totals into model quota."""
+    if raw.lstrip().startswith('{'):
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError('usage JSON debe ser un objeto')
+        result = {agent_name(k): v.get('windows', []) if isinstance(v, dict) and not v.get('error')
+                  else [] for k, v in payload.items()}
+    else:
+        result, current = {}, None
+        uniform = False
+        for line in raw.splitlines():
+            cells = [v.strip() for v in line.split('|')]
+            if len(cells) < 3:
+                continue
+            if cells[0].lower() == 'agente':
+                uniform = len(cells) >= 8 and cells[1].lower() == 'bucket'
+                continue
+            if cells[0]:
+                current = agent_name(cells[0])
+                result.setdefault(current, [])
+            if current is None:
+                continue
+            percent = lambda v: float(v[:-1]) if re.fullmatch(r'\d+(?:\.\d+)?%', v) else None
+            if uniform and len(cells) >= 8:
+                bucket, window, used, remaining, reset, state, reason = cells[1:8]
+                result[current].append(dict(bucket=bucket, window=window, used_pct=percent(used),
+                    remaining_pct=percent(remaining), resets_at=local_quota_reset(reset), state=state,
+                    reason=reason, applicable=False if 'ventana null/ausente' in reason and bucket != 'seven_day' else True,
+                    informational=bucket == 'extra_usage'))
+            else:
+                result[current].append(dict(window=cells[1], used_pct=percent(cells[2]),
+                    resets_at=local_quota_reset(cells[3]) if len(cells)>3 else None))
+    for agent, rows in result.items():
+        if not isinstance(rows, list):
+            result[agent] = []
+            continue
+        for row in rows:
+            if isinstance(row, dict):
+                row.setdefault('bucket', row.get('group') or legacy_bucket(agent, row.get('window', '')))
+    return result
+
+
+def usage_snapshot(args):
+    if args.usage:
+        return parse_usage(sys.stdin.read() if args.usage == '-' else Path(args.usage).read_text())
+    if args.host == 'proxmox':
+        warning('cuota de Cipher no medida; proporcionar --usage; sólo se imprimen los chequeos del nodo')
+        return {}
+    local = detect_local_host()
+    if local is None:
+        # Legacy cuando no se detecta host: mac local, el resto por ssh
+        if args.host == 'mac':
+            command = ['agent-usage', '--json']
+        else:
+            target = args.host if args.host in ('fold', 'omarchy') else 'xbox-ally'
+            command = [ssh_bin(), '-o', 'RemoteCommand=none', '-o', 'ConnectTimeout=8',
+                       target, 'agent-usage --json']
+    elif args.host == local:
+        agent_usage = shutil.which('agent-usage')
+        if not agent_usage:
+            warning('cuota desconocida ≠ libre: agent-usage no disponible en este host; usa --usage')
+            return {}
+        command = [agent_usage, '--json']
+    elif args.host == 'mac':
+        mac_ssh = os.environ.get('BRIDGE_MODELS_MAC_SSH', 'mac-sh').strip() or 'mac-sh'
+        command = [ssh_bin(), '-o', 'RemoteCommand=none', '-o', 'ConnectTimeout=8',
+                   mac_ssh, 'agent-usage --json']
+    else:
+        target = args.host if args.host in ('fold', 'omarchy') else 'xbox-ally'
+        command = [ssh_bin(), '-o', 'RemoteCommand=none', '-o', 'ConnectTimeout=8',
+                   target, 'agent-usage --json']
+    try:
+        run = subprocess.run(command, capture_output=True, text=True, timeout=65, check=False)
+        if run.returncode:
+            raise ValueError('agent-usage exit ' + str(run.returncode))
+        return parse_usage(run.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        warning(f'cuota desconocida ≠ libre: {exc}')
+        return {}
+
+
+def quota_now():
+    return dt.datetime.now(dt.timezone.utc).timestamp()
+
+
+def local_quota_reset(value):
+    try:
+        reset = dt.datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        return reset.astimezone().isoformat() if reset.tzinfo is not None else None
+    except (ValueError, TypeError):
+        return None
+
+
+def model_quota_rows(candidate, usage):
+    rows = usage.get(candidate.get('quota_source', candidate['agent']), [])
+    bucket = candidate.get('quota_bucket') or candidate.get('quota_group')
+    if not bucket or not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        return []
+    buckets = candidate.get('quota_buckets') or [bucket]
+    matching = [r for r in rows if r.get('bucket') in buckets and not r.get('informational')]
+    # A model-specific observation cannot replace its required plan/group observation.
+    if not any(r.get('bucket') == bucket for r in matching):
+        return []
+    return [r for r in matching if r.get('applicable', True)]
+
+
+def unmeasured_windows(candidate, usage):
+    """Configured extra windows of this candidate that the reading reports as null while its main bucket is known."""
+    rows = usage.get(candidate.get('quota_source', candidate['agent']), [])
+    main = candidate.get('quota_bucket')
+    if not main or not isinstance(rows, list) or not any(isinstance(r, dict) and r.get('bucket') == main and numeric(r.get('used_pct'))
+                                                         for r in rows):
+        return []
+    return [b for b in (candidate.get('quota_buckets') or []) if b != main
+            and any(isinstance(r, dict) and r.get('bucket') == b for r in rows)
+            and all(not isinstance(r, dict) or r.get('bucket') != b or r.get('applicable') is False or not numeric(r.get('used_pct'))
+                    for r in rows)]
+
+
+def model_quota_state(candidate, usage):
+    rows = model_quota_rows(candidate, usage)
+    unknown = dict(used_pct=None, quota_status='unknown', quota_resets_at=None,
+                   quota_reason='cuota desconocida ≠ libre')
+    if not rows:
+        return unknown
+    observed_now = quota_now()
+    resets = [local_quota_reset(r.get('resets_at')) for r in rows]
+    expired = {i for i, r in enumerate(resets) if r is not None and stamp(r) <= observed_now}
+    blocked = [i for i, r in enumerate(rows) if i not in expired and
+               (r.get('state') in ('blocked', 'exhausted') or numeric(r.get('used_pct')) and r['used_pct'] >= 85)]
+    if blocked:
+        dates = [resets[i] for i in blocked]
+        reset = max(dates, key=stamp) if all(dates) else None
+        used = [rows[i].get('used_pct') for i in blocked if numeric(rows[i].get('used_pct'))]
+        return dict(used_pct=max(used) if used else None,
+                    quota_status='blocked' if any(rows[i].get('state') == 'blocked' for i in blocked) else 'exhausted',
+                    quota_resets_at=reset, quota_reason='; '.join(dict.fromkeys(rows[i].get('reason', '') for i in blocked)))
+    if expired:
+        return dict(unknown, quota_status='unknown', quota_stale=True, quota_resets_at=max((resets[i] for i in expired), key=stamp),
+                    quota_reason='reinicio vencido: volver a medir')
+    values = [r.get('used_pct') for r in rows]
+    if any(r.get('state') == 'unknown' for r in rows) or not all(numeric(v) and 0<=v<=100 for v in values):
+        return dict(unknown, quota_reason='cuota desconocida ≠ libre; ' + '; '.join(dict.fromkeys(r.get('reason','') for r in rows)))
+    for r in rows:
+        remaining = r.get('remaining_pct')
+        if remaining is not None and (not numeric(remaining) or not 0<=remaining<=100 or abs(r['used_pct']+remaining-100)>0.001):
+            return dict(unknown, quota_reason='usado/restante inconsistentes: desconocido ≠ libre')
+    return dict(used_pct=max(values), quota_status='available', quota_resets_at=resets[values.index(max(values))], quota_reason='')
+
+
+def quota_for(candidate, usage):
+    return model_quota_state(candidate, usage)['used_pct']
+
+
+def quota_block_reason(candidate):
+    status = candidate.get('quota_status')
+    reset = candidate.get('quota_resets_at')
+    local = reset.replace('T', ' ') if reset else None
+    reason = candidate.get('quota_reason') or ''
+    if status in ('exhausted', 'blocked'):
+        label = 'agotado' if status == 'exhausted' else 'bloqueado'
+        detail = ' hasta ' + local if local else '; sin fecha de reinicio: volver a medir'
+        return label + detail + ('; '+reason if reason else '')
+    if candidate.get('quota_stale'):
+        return 'reinicio vencido: volver a medir; desconocido ≠ libre'
+    return None
+
+
+def load_blocks(cache):
+    path = cache / 'blocks.json'
+    if not path.exists():
+        return {}
+    data = read_json(path)
+    if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('blocks'), dict):
+        raise Failure('blocks.json inválido; no se asume disponibilidad', 2)
+    for target, record in data['blocks'].items():
+        if not isinstance(record, dict) or not local_quota_reset(record.get('until')) or not isinstance(record.get('reason'), str):
+            raise Failure('registro de bloqueo inválido: ' + str(target), 2)
+    return data['blocks']
+
+
+def block_command(args, cache, channels):
+    cli, separator, model = args.target.partition(':')
+    cli = 'cipher' if cli == 'hermes' else cli
+    valid = any(e['cli'] == cli and model in expand_model_ids(e['id']) for entries in channels.values() for e in entries)
+    if not separator or not valid or '*' in model:
+        raise Failure('se requiere canal:modelo concreto del mapa', 1)
+    target = cli + ':' + model
+    blocks = load_blocks(cache)
+    if args.command == 'block':
+        until = local_quota_reset(args.until)
+        if not until or not args.reason.strip():
+            raise Failure('--until requiere ISO con zona y --reason no vacío', 1)
+        blocks[target] = dict(until=until, reason=args.reason.strip(), recorded_at=now())
+    else:
+        blocks.pop(target, None)
+    atomic_json(cache / 'blocks.json', dict(version=1, blocks=blocks))
+    result = dict(target=target, action=args.command, record=blocks.get(target), path=str(cache/'blocks.json'))
+    if not args.json:
+        print(('Bloqueo registrado: ' if args.command == 'block' else 'Registro retirado: ') + target)
+        print('Estado local: ' + str(cache/'blocks.json') + '; no modifica cuotas, cuentas ni pagos')
+    return result, 'no aplica (estado local)'
+
+
+def apply_blocks(candidates, usage, blocks):
+    for c in candidates:
+        record = blocks.get(c['cli'] + ':' + c['model'])
+        if not record:
+            continue
+        until = local_quota_reset(record['until'])
+        if stamp(until) > quota_now():
+            if c['quota_status'] in ('blocked', 'exhausted'):
+                provider_reset = c.get('quota_resets_at')
+                until = max((until, provider_reset), key=stamp) if provider_reset else until
+            c.update(quota_status='blocked', quota_resets_at=until,
+                     quota_reason='; '.join(filter(None, (c.get('quota_reason'), record['reason']))))
+            continue
+        if c['quota_status'] in ('blocked', 'exhausted'):
+            continue  # An expired local record cannot weaken an outstanding provider lock.
+        # A replay without an observation AFTER this reset cannot clear the historical block.
+        rows = model_quota_rows(c, usage)
+        fresh = c['quota_status'] == 'available' and rows and all(
+            local_quota_reset(r.get('observed_at')) and stamp(until) < stamp(r['observed_at']) <= quota_now() for r in rows)
+        if not fresh:
+            c.update(used_pct=None, quota_status='unknown', quota_stale=True, quota_resets_at=until,
+                     quota_reason='reinicio vencido: volver a medir; '+record['reason'])
+    return candidates
+
+
+BRACE_GROUP = re.compile(r'\{([^{}]*)\}')
+EXPLICIT_ONLY_SUFFIXES = ('-low', '-xhigh')
+
+
+def expand_model_ids(entry_id):
+    """Expand the one optional `{a,b,c}` group of a map id; ids without a group stay as they are."""
+    groups = BRACE_GROUP.findall(entry_id)
+    if len(groups) > 1:
+        raise Failure('id de mapa con más de un grupo {…}: ' + entry_id, 1)
+    if not groups:
+        if '{' in entry_id or '}' in entry_id:
+            raise Failure('id de mapa con llaves sin cerrar: ' + entry_id, 1)
+        return [entry_id]
+    alternatives = [alternative.strip() for alternative in groups[0].split(',')]
+    rest = BRACE_GROUP.sub('', entry_id, count=1)
+    if ('{' in rest or '}' in rest or len(set(alternatives)) != len(alternatives)
+            or any(not a or re.search(r'\s', a) for a in alternatives)):
+        raise Failure('id de mapa con grupo {…} mal formado (vacío, repetido, con espacios o llaves sueltas): ' + entry_id, 1)
+    return [BRACE_GROUP.sub(lambda _m, a=a: a, entry_id) for a in alternatives]
+
+
+def explicit_only_variant(entry_id, model):
+    """Variants of a braced id that are offered only on an explicit model preference."""
+    return bool(BRACE_GROUP.search(entry_id)) and model.endswith(EXPLICIT_ONLY_SUFFIXES)
+
+
+def dedupe_preserve(ids):
+    """Quita ids repetidos conservando el orden (parses y salida de escaneo)."""
+    seen, out = set(), []
+    for item in ids:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def parse_agy_model_lines(text):
+    # Líneas id<TAB>nombre; ignoramos progreso sin tabulador.
+    ids = []
+    for line in text.splitlines():
+        if '\t' not in line:
+            continue
+        model_id = line.split('\t', 1)[0].strip()
+        if model_id:
+            ids.append(model_id)
+    if not ids:
+        raise ValueError(SCAN_OUTPUT_ERROR)
+    return dedupe_preserve(ids)
+
+
+def parse_codex_model_json(text):
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(SCAN_OUTPUT_ERROR) from exc
+    if not isinstance(payload, dict):
+        raise ValueError(SCAN_OUTPUT_ERROR)
+    models = payload.get('models')
+    if not isinstance(models, list):
+        raise ValueError(SCAN_OUTPUT_ERROR)
+    slugs = []
+    for row in models:
+        if not isinstance(row, dict):
+            raise ValueError(SCAN_OUTPUT_ERROR)
+        slug = row.get('slug')
+        if not isinstance(slug, str) or not slug.strip():
+            continue
+        slugs.append(slug.strip())
+    if not slugs:
+        raise ValueError(SCAN_OUTPUT_ERROR)
+    return dedupe_preserve(slugs)
+
+
+def parse_cursor_model_lines(text):
+    # Tras el encabezado: "id - nombre"; solo nos importan las filas con guión.
+    ids = []
+    for line in text.splitlines():
+        if ' - ' not in line:
+            continue
+        model_id = line.split(' - ', 1)[0].strip()
+        if model_id:
+            ids.append(model_id)
+    if not ids:
+        raise ValueError(SCAN_OUTPUT_ERROR)
+    return dedupe_preserve(ids)
+
+
+MODEL_LINE_PARSERS = dict(agy_tab=parse_agy_model_lines, codex_json=parse_codex_model_json, cursor_dash=parse_cursor_model_lines)
+
+
+def run_lister(argv, timeout=30):
+    """Ejecuta un listador de modelos; tests parchean esta función."""
+    program = argv[0]
+    binary = program if os.path.sep in program else shutil.which(program)
+    if not binary:
+        raise ValueError('binario no encontrado')
+    run = subprocess.run([binary, *argv[1:]], capture_output=True, text=True, timeout=timeout,
+                         stdin=subprocess.DEVNULL, check=False)
+    if run.returncode:
+        raise ValueError('exit ' + str(run.returncode))
+    if not run.stdout:
+        raise ValueError('salida vacía')
+    return run.stdout
+
+
+def model_is_mapped(cli, model_id, channels):
+    for entries in channels.values():
+        for entry in entries:
+            if entry['cli'] != cli:
+                continue
+            for expanded in expand_model_ids(entry['id']):
+                if expanded.endswith('*'):
+                    if model_id.startswith(expanded[:-1]):
+                        return True
+                elif model_id == expanded:
+                    return True
+    return False
+
+
+def normalize_cli_entry(info, scanned_at=None):
+    """Valida un CLI guardado; malformed se ignora solo para ese CLI."""
+    if not isinstance(info, dict):
+        return None
+    if 'listed' not in info or 'unmapped' not in info:
+        return None
+    entry = dict(info)
+    for key in ('listed', 'unmapped'):
+        raw = entry.get(key, [])
+        if not isinstance(raw, list) or any(not isinstance(x, str) or not x.strip() for x in raw):
+            return None
+        entry[key] = dedupe_preserve(x.strip() for x in raw if x.strip())
+    if not entry.get('attemptedAt'):
+        entry['attemptedAt'] = entry.get('scannedAt') or entry.get('okAt')
+    # Entradas legacy con listas válidas y sin okAt cuentan como éxito al scannedAt del archivo.
+    if not entry.get('okAt') and scanned_at and (entry.get('listed') or entry.get('unmapped')):
+        entry['okAt'] = scanned_at
+        entry['ok'] = True
+    return entry
+
+
+def load_scan(scan_path):
+    try:
+        doc = read_json(scan_path)
+        if not isinstance(doc, dict) or not isinstance(doc.get('scannedAt'), str):
+            return None
+        clis_in = doc.get('clis')
+        if not isinstance(clis_in, dict):
+            return None
+        clis = {}
+        for cli, info in clis_in.items():
+            normalized = normalize_cli_entry(info, doc['scannedAt'])
+            if normalized is not None:
+                clis[cli] = normalized
+        if not clis:
+            return None
+        stamp(doc['scannedAt'])
+        return dict(scannedAt=doc['scannedAt'], clis=clis)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, json.JSONDecodeError):
+        pass
+    return None
+
+
+def cli_attempt_age(entry):
+    when = entry.get('attemptedAt')
+    if not when:
+        return math.inf
+    try:
+        return max(0, time.time() - stamp(when))
+    except (ValueError, TypeError, OverflowError):
+        return math.inf
+
+
+def cli_needs_rescan(entry, force):
+    if force or not entry:
+        return True
+    if entry.get('ok'):
+        return cli_attempt_age(entry) >= 7 * 86400
+    return cli_attempt_age(entry) >= 86400
+
+
+def list_cli_entry(cli, spec, channels, now_iso, prior=None):
+    prior = prior or {}
+    # Si el último intento falló, conservamos listed/unmapped del último okAt.
+    if prior.get('okAt'):
+        listed, unmapped = list(prior.get('listed') or []), list(prior.get('unmapped') or [])
+    elif 'listed' in prior and 'unmapped' in prior:
+        listed, unmapped = list(prior.get('listed') or []), list(prior.get('unmapped') or [])
+    else:
+        listed, unmapped = [], []
+    entry = dict(ok=False, error='', listed=listed, unmapped=unmapped,
+                 attemptedAt=now_iso, okAt=prior.get('okAt'))
+    try:
+        listed = MODEL_LINE_PARSERS[spec['parser']](run_lister(spec['argv']))
+        prefixes = spec.get('id_prefixes')
+        if prefixes:
+            listed = [model_id for model_id in listed if any(model_id.startswith(p) for p in prefixes)]
+        entry.update(listed=listed,
+                     unmapped=[model_id for model_id in listed if not model_is_mapped(cli, model_id, channels)],
+                     ok=True, okAt=now_iso)
+    except Exception as exc:
+        detail = str(exc).strip()
+        if detail == SCAN_OUTPUT_ERROR or isinstance(exc, json.JSONDecodeError):
+            entry['error'] = 'no disponible: ' + SCAN_OUTPUT_ERROR
+        else:
+            entry['error'] = 'no disponible: ' + detail
+    return entry
+
+
+def merge_scan_clis(prior, fresh):
+    """Último intento gana; un fallo no borra listed/unmapped del último okAt."""
+    merged = dict(prior or {})
+    for cli, entry in fresh.items():
+        old = merged.get(cli)
+        if old and old.get('okAt') and not entry.get('ok'):
+            merged[cli] = dict(entry,
+                               listed=list(old.get('listed') or entry.get('listed') or []),
+                               unmapped=list(old.get('unmapped') or entry.get('unmapped') or []),
+                               okAt=old.get('okAt'))
+        else:
+            merged[cli] = entry
+    return merged
+
+
+def scan_models(channels, cache=None, force=False):
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    scan_path = cache / 'scan.json' if cache is not None else None
+    old = load_scan(scan_path) if scan_path and scan_path.exists() else None
+    to_run = []
+    clis = {}
+    for cli, spec in MODEL_LISTERS.items():
+        prev = (old or {}).get('clis', {}).get(cli)
+        if not cli_needs_rescan(prev, force):
+            clis[cli] = prev
+            continue
+        to_run.append((cli, spec))
+    if to_run:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(to_run)) as pool:
+            futures = {pool.submit(list_cli_entry, cli, spec, channels, now_iso,
+                                   (old or {}).get('clis', {}).get(cli)): cli
+                       for cli, spec in to_run}
+            for future in concurrent.futures.as_completed(futures):
+                cli = futures[future]
+                clis[cli] = future.result()
+    if not clis and old:
+        return old
+    result = dict(scannedAt=now_iso, clis=clis)
+    if scan_path:
+        current = load_scan(scan_path) if scan_path.exists() else None
+        merged_clis = merge_scan_clis((current or old or {}).get('clis', {}), result['clis'])
+        for cli, spec in MODEL_LISTERS.items():
+            if cli not in merged_clis:
+                prior = (current or old or {}).get('clis', {}).get(cli)
+                merged_clis[cli] = (list_cli_entry(cli, spec, channels, now_iso, prior) if force
+                                    else dict(ok=False, error='', listed=list((prior or {}).get('listed') or []),
+                                              unmapped=list((prior or {}).get('unmapped') or []),
+                                              attemptedAt=(prior or {}).get('attemptedAt'),
+                                              okAt=(prior or {}).get('okAt')))
+        result['clis'] = merged_clis
+        try:
+            atomic_json(scan_path, result)
+        except OSError:
+            pass
+    return result
+
+
+def scan_warnings(scan_path):
+    warnings = []
+    try:
+        scan = load_scan(scan_path) if scan_path.exists() else None
+        if scan is None:
+            return warnings
+        seen = scan.get('scannedAt') or ''
+        label = seen[:10] if seen else 'desconocida'
+        for cli, info in scan.get('clis', {}).items():
+            unmapped = info.get('unmapped') or []
+            if unmapped:
+                warnings.append('modelos no catalogados en ' + cli + ': ' + ', '.join(unmapped)
+                                + ' (visto ' + label + '); evaluar y registrar en el mapa')
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return warnings
+
+
+def maybe_scan(cache, channels, no_sync=False):
+    global _PROCESS_SCAN_ATTEMPTED
+    scan_path = cache / 'scan.json'
+    extra = []
+    try:
+        old = load_scan(scan_path) if scan_path.exists() else None
+    except Exception as exc:
+        detail = str(exc).strip() or exc.__class__.__name__
+        return ['escaneo de modelos no disponible: ' + detail]
+    stale = any(cli_needs_rescan((old or {}).get('clis', {}).get(cli), False) for cli in MODEL_LISTERS) if old else True
+    if scan_path.exists() and old is None:
+        stale = True
+    if not no_sync and stale:
+        if _PROCESS_SCAN_ATTEMPTED:
+            return extra + scan_warnings(scan_path)
+        _PROCESS_SCAN_ATTEMPTED = True
+        try:
+            scan_models(channels, cache=cache, force=False)
+        except Exception as exc:
+            detail = str(exc).strip() or exc.__class__.__name__
+            extra.append('escaneo de modelos no disponible: ' + detail)
+    try:
+        return extra + scan_warnings(scan_path)
+    except Exception as exc:
+        detail = str(exc).strip() or exc.__class__.__name__
+        return extra + ['escaneo de modelos no disponible: ' + detail]
+
+
+def render_scan(result):
+    for cli, info in result.get('clis', {}).items():
+        if info.get('ok'):
+            unmapped = dedupe_preserve(info.get('unmapped') or [])
+            print(cli + ': ' + (', '.join(unmapped) if unmapped else 'todos catalogados'))
+        else:
+            print(cli + ': ' + (info.get('error') or 'no disponible'))
+
+
+TIERS = ('trivial', 'intermediate', 'complex')
+# Capability of a serious-tier candidate: mean of these dataset metrics, each scaled to 0-100. Every serious model has all
+# three in the benchmark; a candidate missing any of them has no capability (ranks last, never NaN). Edit here to change it.
+SERIOUS_CAPABILITY = (('aa_intelligence_index', None, 1), ('aa_terminal_bench_4', 'tbench_4_0_accuracy', 100),
+                      ('aa_frontiercode_2', 'epoch_frontiercode', 100))
+
+
+def capability(row):
+    metrics = row.get('metrics') or {}
+    intel = metrics.get('aa_intelligence_index')
+    if not numeric(intel):
+        return None
+    # No mezclar versiones del benchmark: o el par nuevo completo, o el viejo completo.
+    term_new, code_new = metrics.get('aa_terminal_bench_4'), metrics.get('aa_frontiercode_2')
+    if numeric(term_new) and numeric(code_new):
+        triple = (intel, term_new * 100, code_new * 100)
+    else:
+        term_old, code_old = metrics.get('tbench_4_0_accuracy'), metrics.get('epoch_frontiercode')
+        if not (numeric(term_old) and numeric(code_old)):
+            return None
+        triple = (intel, term_old * 100, code_old * 100)
+    return round(sum(triple) / len(triple), 4)
+
+
+def tier_override(entry, model):
+    """Optional policy data on a map entry: `tier` = one tier for every variant, or {effort suffix: tier}
+    (a suffix that is not listed has no tier, i.e. it is only reachable with an explicit preference)."""
+    tier = entry.get('tier')
+    if isinstance(tier, dict):
+        tier = tier.get(model.rpartition('-')[2])
+    return tier if tier in TIERS else None
+
+
+def selection_tier(entry, model):
+    cli, name = entry['cli'], model.lower()
+    if entry['role'] in ('avoid', 'marginal'):
+        return None
+    if 'tier' in entry:
+        return tier_override(entry, name)
+    if cli == 'claude':
+        return 'trivial' if 'haiku' in name else 'intermediate' if 'sonnet' in name else 'complex'
+    if cli in ('codex', 'cipher'):
+        return 'intermediate' if '-sol' in name else 'complex' if '-astra' in name else None
+    if cli == 'agy':
+        if 'opus' in name or 'fable' in name:
+            return 'complex'
+        return 'complex' if name.endswith(('-high', '-xhigh')) else 'intermediate' if name.endswith(('-medium', '-low')) else None
+    if cli == 'cursor':
+        return 'complex' if 'xhigh' in name else 'intermediate' if 'medium' in name or 'composer' in name else None
+    if cli == 'grok':
+        return 'complex' if name.endswith('-high') else 'intermediate' if name.endswith(('-medium', '-low')) else None
+    if cli in ('zcode', 'claude-zai', 'opencode') and 'glm' in name:
+        return 'intermediate'
+    return None
+
+
+def nominal_price(entry, side):
+    """Owner-assigned price (not measured); the caller uses it only when the dataset has none."""
+    nominal = entry.get('nominal_price')
+    value = nominal.get(side + 'PerM') if isinstance(nominal, dict) else None
+    return value if numeric(value) and value >= 0 else None  # numeric() already rejects bool, NaN and inf
+
+
+def selection_candidates(data, channels, usage):
+    candidates = []
+    for row in ours_rows(data, channels):
+        for entry in channels[row['id']]:
+            for model in expand_model_ids(entry['id']):
+                tier = selection_tier(entry, model)
+                candidate = dict(agent=agent_name(entry['cli']), cli=entry['cli'], model=model,
+                                 tier=tier, role=entry['role'], capability=capability(row),
+                                 cost_source='dataset' if numeric(price(row, 'output')) else
+                                 'nominal' if nominal_price(entry, 'output') is not None else None,
+                                 cost=price(row, 'output') if numeric(price(row, 'output')) else nominal_price(entry, 'output'),
+                                 input_cost=price(row, 'input') if numeric(price(row, 'input')) else nominal_price(entry, 'input'),
+                                 host=entry.get('host'), command=entry.get('command'),
+                                 availability_check=entry.get('availability_check'),
+                                 default=entry.get('default', False) or model == entry.get('default_model'),
+                                 default_for=entry.get('default_for', []),
+                                 explicit_only=explicit_only_variant(entry['id'], model),
+                                 fallback_priority=entry.get('fallback_priority'),
+                                 quota_group=entry.get('quota_group'), quota_bucket=entry.get('quota_bucket', entry.get('quota_group')),
+                                 quota_buckets=entry.get('quota_buckets'),
+                                 quota_source=entry.get('quota_source', agent_name(entry['cli'])),
+                                 auto_select=entry.get('auto_select', True))
+                candidate.update(model_quota_state(candidate, usage))
+                candidate['unmeasured_windows'] = unmeasured_windows(candidate, usage)
+                if entry.get('quota_note', '').startswith('Hypothesis:'):
+                    candidate.update(quota_proxy_used_pct=candidate['used_pct'], used_pct=None, quota_status='unknown',
+                                     quota_reason='cuota propia no medida; proxy de proveedor es hipótesis, desconocido ≠ libre')
+                candidates.append(candidate)
+    return candidates
+
+
+def host_block(candidate, host):
+    agent = candidate['agent']
+    if agent == 'cipher':
+        return 'host: Cipher corre en homelab, no en ' + host if host in ('fold', 'ally', 'omarchy') else None
+    if host == 'proxmox':
+        return 'host: canal no documentado en el nodo homelab; no ejecutar desde Mac'
+    if host != 'mac' and agent not in ('codex', 'cursor', 'agy', 'claude', 'zai', 'opencode'):
+        return 'host: canal no documentado en ' + host
+    if host == 'fold' and candidate['cli'] == 'zcode':
+        return 'host: Fold usa ai zai / claude-zai, no zcode'
+    if host == 'ally' and agent in ('claude', 'zai'):
+        return 'host: Ally tiene OAuth Claude o configuración Z.ai pendientes (registro 2026-11-04)'
+    return None
+
+
+def candidate_blocks(candidate, task_class, host):
+    tier = 'intermediate' if task_class in ('audit', 'review') else task_class
+    reasons = []
+    if host_block(candidate, host):
+        reasons.append(host_block(candidate, host))
+    if candidate['tier'] != tier:
+        reasons.append('capacidad: fuera del escalón ' + tier)
+    if candidate['role'] == 'candidate' or candidate['role'] == 'fallback' and not candidate.get('fallback_ready'):
+        reasons.append('capacidad: ' + candidate['role'] + '; requiere preferencia explícita o promoción en el mapa')
+    if candidate.get('explicit_only'):
+        reasons.append('capacidad: variante disponible con preferencia de modelo explícita')
+    used = candidate['used_pct']
+    # A serious task class is itself the justification for Opus/Fable; any other class still needs --justify or --prefer.
+    if (candidate['agent'] == 'claude' and candidate['tier'] == 'complex' and task_class != 'complex'
+            and not candidate.get('justified')):
+        reasons.append('capacidad: Opus/Fable requiere --justify o preferencia explícita')
+    # `auto_select: false` on a map entry = protected: only reachable with --prefer or --justify (its own cap is not measurable).
+    if candidate.get('auto_select') is False and not candidate.get('justified'):
+        reasons.append('capacidad: protegido (tope propio no medible por agent-usage); requiere --prefer o --justify')
+    if quota_block_reason(candidate):
+        reasons.append(quota_block_reason(candidate))
+    if used is None:
+        reasons.append(candidate.get('quota_reason') or 'cuota desconocida ≠ libre')
+    elif used is not None and used >= 85:
+        reasons.append(f'cuota {used:g}% ≥ 85%')
+    return reasons
+
+
+def delegation_history():
+    """Read the existing local log format; never invent historical scores."""
+    explicit = os.environ.get('BRIDGE_MODELS_LOG')
+    paths = [Path(explicit)] if explicit else sorted(Path('data/logs').glob('*.md'))
+    history = {}
+    for path in paths:
+        for line in path.read_text().splitlines():
+            record = line.lstrip().removeprefix('- ').strip(' `')
+            cells = [v.strip().strip('`') for v in record.split('·')]
+            if len(cells) < 5 or cells[3] not in ('aceptado', '2º pase', 'descartado') and not cells[3].startswith('escalado a '):
+                continue
+            key = (agent_name(cells[0]), cells[1])
+            failed, total = history.get(key, (0, 0))
+            history[key] = (failed + (cells[3] != 'aceptado'), total + 1)
+    return {key: failed / total for key, (failed, total) in history.items()}
+
+
+def quota_band(candidate, serious=False):
+    used = candidate['used_pct']
+    return math.inf if used is None else 1 if candidate.get('subagent') and not serious else 0 if used < 50 else 1 if used < 85 else 2
+
+
+def benchmark_rankable(candidate):
+    return numeric(candidate.get('capability')) and candidate.get('cost_source') == 'dataset' and numeric(candidate['cost'])
+
+
+def benchmark_dominates(winner, loser, history):
+    if loser['tier'] != winner['tier'] or not benchmark_rankable(loser) or not benchmark_rankable(winner):
+        return False
+    if quota_band(winner) > quota_band(loser):
+        return False
+    fail_l = history.get((loser['agent'], loser['model'])) or 0
+    fail_w = history.get((winner['agent'], winner['model'])) or 0
+    if fail_w > fail_l:
+        return False
+    if winner['capability'] < loser['capability'] or winner['cost'] > loser['cost']:
+        return False
+    return winner['capability'] > loser['capability'] or winner['cost'] < loser['cost']
+
+
+def drop_dominated(available, history, ignore_cli=None):
+    dominated = {}
+    for i, loser in enumerate(available):
+        for j, winner in enumerate(available):
+            if i == j:
+                continue
+            if loser['cli'] == winner['cli'] and loser['model'] == winner['model']:
+                continue
+            if ignore_cli and winner['cli'] == ignore_cli:
+                continue
+            if benchmark_dominates(winner, loser, history):
+                dominated[i] = winner
+                break
+    if len(dominated) == len(available):
+        return available, []
+    survivors = [c for i, c in enumerate(available) if i not in dominated]
+    return survivors, [(available[i], dominated[i]) for i in dominated]
+
+
+def selection_rank(candidate, history, serious=False):
+    failure = history.get((candidate['agent'], candidate['model']))
+    band = quota_band(candidate, serious)
+    # Serious tasks: quota band -> tasa de fallo (sin historial = 0) -> capacidad -> coste. Diario: banda -> fallo -> coste.
+    cap = candidate.get('capability')
+    capability_key = (-cap if numeric(cap) else math.inf,) if serious else ()
+    return (band, failure if failure is not None else 0, *capability_key,
+            candidate['cost'] if numeric(candidate['cost']) else math.inf,
+            candidate['input_cost'] if numeric(candidate['input_cost']) else math.inf,
+            candidate['cli'], candidate['model'])
+
+
+def matching_candidates(candidates, preference, task_class):
+    requested, separator, model = preference.partition(':')
+    requested = requested.strip().lower()
+    exact_cli = [c for c in candidates if c['cli'] == requested]
+    matches = exact_cli or [c for c in candidates if c['agent'] == agent_name(requested)]
+    if separator:
+        return [c for c in matches if c['model'] == model]
+    cheap = [c for c in matches if c['role'] in ('default', 'cheap-default')
+             and not c.get('explicit_only') and c['tier'] != 'complex']
+    # Cipher is a single fixed candidate explicitly named by the caller, never an automatic fallback.
+    if matches and all(c['cli'] == 'cipher' for c in matches):
+        return [c for c in matches if c['default']]
+    task_defaults = [c for c in cheap if task_class in c['default_for']]
+    picked = task_defaults or [c for c in cheap if c['default']] or cheap
+    if picked:
+        return picked
+    # Solo serious/default sin barato: devolvemos primarios del escalón pedido para choose_candidate.
+    if not separator:
+        wanted = 'intermediate' if task_class in ('audit', 'review') else task_class
+        return [c for c in matches if c['role'] in ('default', 'cheap-default', 'serious')
+                and not c.get('explicit_only') and c['tier'] == wanted]
+    return cheap
+
+
+def channel_tier_primaries(candidates, cli, wanted, task_class, host, exclude):
+    """Con --prefer CANAL (sin :modelo), primarios auto-elegibles del escalón pedido en ese CLI."""
+    blocked_roles = frozenset(('candidate', 'fallback', 'avoid', 'marginal'))
+    picks = []
+    for c in candidates:
+        if c['cli'] != cli or c['agent'] == exclude:
+            continue
+        if c['tier'] != wanted or c['role'] not in ('default', 'cheap-default', 'serious'):
+            continue
+        if c.get('explicit_only') or c['role'] in blocked_roles:
+            continue
+        # auto_select:false sigue protegido aunque el canal esté nombrado (p. ej. Fable)
+        if c.get('auto_select') is False:
+            continue
+        if host_block(c, host) or (c['cli'] == 'cursor' and c['role'] == 'avoid'):
+            continue
+        if candidate_blocks(c, task_class, host):
+            continue
+        picks.append(c)
+    return picks
+
+
+def preferred_fallbacks(available):
+    """Among ready fallbacks of one channel and tier keep only the lowest `fallback_priority` (absent = lowest)."""
+    def priority(c):
+        value = c.get('fallback_priority')
+        return value if isinstance(value, int) and not isinstance(value, bool) else math.inf
+    best = {}
+    for c in available:
+        if c['role'] == 'fallback':
+            key = (c['cli'], c['tier'])
+            best[key] = min(best.get(key, math.inf), priority(c))
+    return [c for c in available if c['role'] != 'fallback' or priority(c) == best[(c['cli'], c['tier'])]]
+
+
+def bare_channel_matches(matches, candidates, preference, wanted, task_class, args, exclude, existing):
+    """Con --prefer CANAL, filtra protegidos y sube al primario del escalón pedido."""
+    if existing or ':' in preference:
+        return matches
+    matches = [c for c in matches if c.get('auto_select') is not False]
+    if matches and not any(c['tier'] == wanted for c in matches):
+        tiered = channel_tier_primaries(candidates, matches[0]['cli'], wanted, task_class, args.host, exclude)
+        if tiered:
+            return tiered
+    return matches
+
+
+def choose_candidate(candidates, args, history, exclude=None, preference=None, task_class=None, existing=False,
+                     dominated=None, ignore_dominator_cli=None):
+    task_class = task_class or args.task_class
+    available = [c for c in candidates if c['agent'] != exclude
+                 and not candidate_blocks(c, task_class, args.host)]
+    if preference:
+        matches = matching_candidates(candidates, preference, task_class)
+        if not matches:
+            message = 'preferencia no catalogada: ' if ':' in preference else 'canal sin modelo barato/default; indique :MODELO: '
+            raise Failure(message + preference, 1)
+        # Explicit choice may override tier/unknown with warnings, never known quota blocks, host or independence.
+        matches = [c for c in matches if c['agent'] != exclude and not host_block(c, args.host)
+                   and not (c['cli'] == 'cursor' and c['role'] == 'avoid')]
+        if not matches:
+            raise Failure('preferencia incompatible con host, coste de Cursor o revisor independiente', 1)
+        wanted = 'intermediate' if task_class in ('audit', 'review') else task_class
+        matches = bare_channel_matches(matches, candidates, preference, wanted, task_class, args, exclude, existing)
+        if not matches:
+            raise Failure('canal sin modelo barato/default; indique :MODELO: ' + preference, 1)
+        suitable = [c for c in matches if c['tier'] == wanted]
+        chosen = min(suitable or matches, key=lambda c: selection_rank(c, history, task_class == 'complex'))
+        if not existing and chosen.get('quota_status') in ('exhausted', 'blocked') and ':' not in preference:
+            alternates = [c for c in available if c['cli'] == chosen['cli'] and c['model'] != chosen['model']
+                          and c['role'] in ('default', 'cheap-default') and not c.get('explicit_only')
+                          and c['tier'] == wanted]
+            if alternates:
+                pick = min(alternates, key=lambda c: selection_rank(c, history, task_class == 'complex'))
+                return dict(pick, substituted_primary=chosen)
+            ready = preferred_fallbacks([c for c in available if c['cli'] == chosen['cli'] and c['role'] == 'fallback'
+                                         and c['tier'] == wanted])
+            if ready:
+                return min(ready, key=lambda c: selection_rank(c, history))
+        if not existing and chosen.get('quota_status') in ('exhausted', 'blocked'):
+            raise Failure('BLOQUEADO: ' + chosen['cli'] + ':' + chosen['model'] + ': '
+                          + quota_block_reason(chosen) + '; no se sustituye por otro modelo o canal', 2)
+        return chosen
+    if args.justify and task_class == 'complex':
+        justified = [c for c in available if c.get('subagent') and c['tier'] == 'complex']
+        available = justified or available
+    available = preferred_fallbacks(available)
+    if task_class not in ('complex', 'trivial') and not preference:
+        available, pairs = drop_dominated(available, history, ignore_cli=ignore_dominator_cli)
+        if dominated is not None:
+            dominated.extend(pairs)
+    return min(available, key=lambda c: selection_rank(c, history, task_class == 'complex')) if available else None
+
+
+def candidate_command(candidate, host):
+    if candidate is None:
+        return 'sin candidato con filtros completos'
+    agent, model = candidate['agent'], shlex.quote(candidate['model'])
+    if agent == 'self':
+        return 'trabajo directo existente; no relanzar'
+    if agent == 'cipher':
+        return candidate['command']
+    if candidate.get('subagent'):
+        return 'Agent(model="' + candidate['model'].split('-')[1] + '", prompt="BRIEF cerrado + verify-first")'
+    commands = dict(codex=f'codex exec -m {model} -c model_reasoning_effort=medium "BRIEF cerrado"',
+                    cursor=f'cursor-agent -p --model {model} "BRIEF cerrado"',
+                    agy=f'agy --model {model} -p="BRIEF cerrado"',
+                    claude=f'claude --model {model} -p "BRIEF cerrado"',
+                    zai=f'claude-zai --model {model} -p "BRIEF cerrado"',
+                    opencode=f'opencode run -m {model} "BRIEF cerrado"',
+                    grok='grok-headless --model ' + shlex.quote(candidate['model'].rpartition('-')[0]) + ' --effort '
+                    + shlex.quote(candidate['model'].rpartition('-')[2]) + ' --prompt-file BRIEF.md',
+                    dsh='dsh --profile headless "BRIEF cerrado"', copilot='copilot -p "BRIEF cerrado"')
+    command = commands.get(agent, 'comprobar comando del canal')
+    if candidate['cli'] == 'zcode':
+        command = 'zcode -p "BRIEF cerrado" # comprobar /model: ' + candidate['model']
+    if host == 'mac':
+        return 'cd /ruta/real/WORKTREE && ' + command
+    local = detect_local_host()
+    if host in ('fold', 'omarchy'):
+        if agent == 'agy':
+            command = f'agy --model {model} --print "BRIEF cerrado"'
+        if agent == 'codex':
+            command = f'codex exec --skip-git-repo-check -C "$PWD" -m {model} -c model_reasoning_effort=medium "BRIEF cerrado"'
+        inner = 'export PATH="$HOME/.local/bin:$PATH"; cd ~/projects/REPO-WORKTREE && ' + command
+        if local == host:
+            return inner
+        return ssh_bin() + ' -o RemoteCommand=none -o RequestTTY=no ' + host + ' ' + shlex.quote(inner)
+    script = (
+        'Import-Module "$env:USERPROFILE\\Tools\\ai-station\\source\\AiStation.psm1"; '
+        'Set-Location -LiteralPath "C:\\ruta\\real\\WORKTREE"; ai run ' + agent + ' '
+        + command.split(' ', 1)[1] + '; exit $LASTEXITCODE')
+    encoded = base64.b64encode(script.encode('utf-16le')).decode('ascii')
+    ps_line = 'powershell -NoProfile -EncodedCommand ' + encoded + ' # script UTF-16LE: ' + script
+    if local == 'ally':
+        return ps_line
+    return ssh_bin() + ' -o RemoteCommand=none xbox-ally ' + ps_line
+
+
+def selection_context(candidates, args):
+    for c in candidates:
+        primaries = [p for p in candidates if p['cli'] == c['cli'] == 'agy' and p['tier'] == c['tier']
+                     and p['role'] in ('default', 'cheap-default') and not p.get('explicit_only')]
+        c['fallback_ready'] = (c['role'] == 'fallback' and bool(primaries)
+                               and all(p.get('quota_status') in ('exhausted', 'blocked', 'unknown') for p in primaries)
+                               and c.get('quota_status') == 'available')
+        c['subagent'] = (args.host == 'mac' and args.claude_mode == 'subagent' and c['agent'] == 'claude'
+                         and any(name in c['model'] for name in ('haiku', 'sonnet', 'opus')))
+        # Solo :modelo explícito o --justify levantan auto_select:false (Fable), no --prefer CANAL.
+        c['justified'] = bool(args.justify or (args.prefer and ':' in args.prefer))
+        c['host'] = c['host'] or args.host
+    return candidates
+
+
+def selection_preflight(args):
+    if args.homelab:
+        if args.host in ('fold', 'ally', 'omarchy'):
+            raise Failure('--homelab es del nodo homelab; no puede trasladar trabajo de Fold/Ally/Omarchy', 1)
+        args.host = 'proxmox'
+    preference = agent_name((args.prefer or '').partition(':')[0])
+    if preference == 'cipher' and args.availability == 'cipher=down':
+        raise Failure('BLOQUEADO: Cipher no responde; no se sustituye por otro agente', 2)
+
+
+def selection_warnings(args, executor, reviewer):
+    warnings = []
+    for c in (executor, reviewer):
+        if not c:
+            continue
+        if c.get('cost_source') == 'nominal':
+            warnings.append('precio nominal (no medido): ' + c['cli'] + ':' + c['model'])
+        if c.get('auto_select') is False:
+            warnings.append('tope Fable 50 % semanal no medible por agent-usage; uso conservador')
+        if c.get('unmeasured_windows'):
+            warnings.append(c['cli'] + ':' + c['model'] + ': ventanas no medidas (' + ', '.join(c['unmeasured_windows'])
+                            + '); se usa ' + str(c.get('quota_bucket')))
+        if args.task_class == 'complex' and c.get('tier') == 'complex' and c.get('capability') is None and c['agent'] != 'self':
+            warnings.append('capacidad no calculable (falta una métrica del dataset): ' + c['cli'] + ':' + c['model'] + '; se ordena último')
+        if c.get('subagent'):
+            warnings.append(c['cli'] + ':' + c['model'] + ': cuota compartida con la sesión; resuelta por buckets medidos, faltantes desconocidos')
+        if c.get('quota_bucket'):
+            warnings.append('cuota ' + c['cli'] + ' por bucket: ' + str(c.get('quota_bucket')) + '; estado ' + str(c.get('quota_status')))
+        if c.get('substituted_primary'):
+            blocked = c['substituted_primary']
+            warnings.append('primario ' + blocked['cli'] + ':' + blocked['model'] + ' no utilizable; se usa '
+                            + c['cli'] + ':' + c['model'])
+        if c['agent'] == 'agy':
+            if c.get('fallback_ready'):
+                warnings.append('fallback con cuota propia medida; grupo primario no utilizable')
+        if c['agent'] == 'cipher':
+            warnings += ['hipótesis: Cipher comparte la cuota Codex del usuario; no medida en Hermes',
+                         'disponibilidad Cipher declarada ' + args.availability.split('=')[1]
+                         + '; comprobar (no ejecutado por select): ' + c['availability_check']]
+    if args.prefer and executor:
+        chosen = reviewer if args.executor and reviewer else executor
+        warnings += ['preferencia explícita: ' + r for r in candidate_blocks(chosen, args.task_class, args.host)]
+    if args.executor:
+        warnings.append('--executor identifica trabajo existente; no relanzarlo ni aprobarlo por sí mismo')
+        if executor and quota_block_reason(executor):
+            warnings.append('ejecutor previo (no relanzar): ' + quota_block_reason(executor))
+    if args.justify:
+        warnings.append('justificación de complejidad: ' + args.justify)
+    warnings.append('plan condicional: comprobar scope, tools, transporte/auth y cuota del host; no ejecuta agentes')
+    return warnings
+
+
+def selection_reason(args, direct, executor):
+    if direct:
+        return 'tarea trivial: hazlo tú si coordinar cuesta más; --separable elige Haiku'
+    if args.prefer:
+        return 'preferencia explícita del usuario'
+    if args.task_class == 'trivial' and args.separable:
+        return 'subtarea separable: Haiku Agent si sus buckets están medidos; desconocido ≠ libre'
+    if args.host == 'proxmox' and not executor:
+        return 'Cipher es candidato natural del homelab; role=candidate requiere --prefer cipher; no se promueve solo'
+    if args.justify and executor and executor.get('subagent'):
+        return 'complejidad justificada: Opus/Fable; aceptación por otro canal'
+    if args.task_class == 'complex':
+        return 'nivel serio (Fable/Astra/Opus/Argon/Neon): banda de cuota <50% / 50–85% → historial (tasa de fallos) → capacidad → coste → ID estable'
+    if executor and executor.get('subagent'):
+        return 'Sonnet comparte buckets medidos de sesión; selección por bandas, historial y coste'
+    return 'host/capacidad; banda de cuota <50% / 50–85%; dentro de banda → historial (tasa de fallos) → coste → ID estable'
+
+
+def existing_executor(candidates, args, history, dominated=None):
+    if args.executor == 'self':
+        return dict(agent='self', cli='self', model='current', host=args.host, used_pct=None)
+    return choose_candidate(candidates, args, history, preference=args.executor or args.prefer,
+                            existing=bool(args.executor), dominated=dominated)
+
+
+def reviewer_exclusion(executor, args):
+    if executor and executor['agent'] == 'self' and args.claude_mode == 'subagent':
+        return 'claude'
+    return executor['agent'] if executor else agent_name(args.executor or '')
+
+
+def select_agents(args, cache, base, channels):
+    selection_preflight(args)
+    data, _, benchmark_warnings = select_load_data(cache, base, getattr(args, 'no_sync', False))
+    usage = usage_snapshot(args)
+    candidates = selection_context(apply_blocks(selection_candidates(data, channels, usage), usage, load_blocks(cache)), args)
+    history = delegation_history()
+    dominated = []
+    executor = existing_executor(candidates, args, history, dominated)
+    degraded = False
+    if executor is None and args.task_class == 'complex' and not args.executor:
+        # No serious-tier model is usable: hand the task to the best usable daily model, never silently (see warnings).
+        executor = choose_candidate(candidates, args, history, task_class='intermediate', dominated=dominated)
+        degraded = executor is not None
+    direct = args.task_class == 'trivial' and not args.separable and not args.prefer and not args.executor
+    if direct:
+        executor = dict(agent='self', cli='self', model='current', used_pct=None)
+    reviewer = None if args.task_class == 'trivial' else choose_candidate(candidates, args, history,
+        exclude=reviewer_exclusion(executor, args), task_class='review',
+        preference=args.prefer if args.executor else None, dominated=dominated,
+        ignore_dominator_cli=executor['cli'] if executor else None)
+    scan_warnings_list = maybe_scan(cache, channels, getattr(args, 'no_sync', False))
+    warnings = benchmark_warnings + scan_warnings_list + selection_warnings(args, executor, reviewer)
+    if degraded:
+        warnings.insert(0, 'ningún modelo de nivel serio (Fable/Astra/Opus/Argon/Neon) disponible: tarea compleja degradada a '
+                        + executor['cli'] + ':' + executor['model'])
+    rejected = selection_rejections(candidates, args, executor, reviewer, dominated)
+    return dict(executor=executor, reviewer=reviewer, direct=direct, host=args.host,
+                executor_command='hazlo tú; evita coste de coordinación' if direct else candidate_command(executor, args.host),
+                reviewer_command=candidate_command(reviewer, args.host), warnings=warnings, rejected=rejected,
+                reason=selection_reason(args, direct, executor),
+                degraded=degraded, degraded_to=(executor['cli'] + ':' + executor['model']) if degraded else None,
+                data_date=data['generatedAt'], history_entries=len(history))
+
+
+def selection_rejections(candidates, args, executor, reviewer, dominated=None):
+    dominated = dominated or []
+    dominators = {(loser['cli'], loser['model']): winner for loser, winner in dominated}
+    rejected = []
+    for c in candidates:
+        if c == executor or c == reviewer:
+            continue
+        key = (c['cli'], c['model'])
+        if key in dominators:
+            winner = dominators[key]
+            reasons = [f'dominado por {winner["cli"]}:{winner["model"]}: más capaz y no más caro (benchmark)']
+        else:
+            reasons = candidate_blocks(c, args.task_class, args.host)
+        if executor and c['agent'] == reviewer_exclusion(executor, args):
+            reasons.append('revisor: mismo canal que ejecutor')
+        if args.task_class == 'complex' and c['tier'] == 'complex' and c.get('capability') is None:
+            reasons.append('capacidad no calculable (falta una métrica del dataset): se ordena último')
+        rejected.append(dict(channel=c['cli'] + ':' + c['model'],
+                             reason='; '.join(reasons) or 'menor prioridad por cuota/historial/coste'))
+    return rejected
+
+
+def render_selection(result):
+    for label, key in [('Ejecutor', 'executor'), ('Revisor', 'reviewer')]:
+        c = result[key]
+        name = c['cli'] + ':' + c['model'] if c else 'ninguno (faltan datos/canal independiente)'
+        if c and c.get('used_pct') is not None:
+            name += (f" (proxy Codex {c['used_pct']:g}%, hipótesis)" if c['agent'] == 'cipher'
+                     else f" (cuota usada {c['used_pct']:g}%)")
+        print(label + ': ' + name + ' @' + (c.get('host') or result['host'] if c else result['host']))
+        print('  ' + result[key + '_command'])
+    print('Motivo: ' + result['reason'])
+    print('Historial: ' + str(result['history_entries']) + ' pares agente/modelo con resultados locales')
+    for message in result['warnings']:
+        print('Aviso: ' + message)
+    print('Descartadas:')
+    for row in result['rejected']:
+        print('  ' + row['channel'] + ': ' + row['reason'])
+
+
+def run_scan_command(args, cache, channels):
+    result = scan_models(channels, cache=cache, force=args.force)
+    if not args.json:
+        render_scan(result)
+    return result, result['scannedAt']
+
+
+def run_select_command(args, cache, base, channels):
+    result = select_agents(args, cache, base, channels)
+    if not args.json:
+        render_selection(result)
+    return result, result['data_date']
+
+
+def execute(args, cache, base, channel_path):
+    if args.command in ('top', 'recommend') and not args.local:
+        if args.vram is not None or args.ram is not None or args.all_sizes:
+            raise Failure('--vram, --ram y --all-sizes requieren --local', 1)
+    if args.command == 'sync':
+        result = sync(cache, base, args.force)
+        return result, result.get('generatedAt', 'desconocida')
+    channels = load_channels(channel_path)
+    if args.command in ('block', 'unblock'):
+        return block_command(args, cache, channels)
+    if args.command == 'select':
+        return run_select_command(args, cache, base, channels)
+    if args.command == 'scan':
+        return run_scan_command(args, cache, channels)
+    if args.command == 'recommend':
+        result = recommend(base, args)
+        if args.local:
+            result = local_recommend(result, args, cache, channels, channel_path)
+        elif not args.json:
+            render_recommend(result, channels)
+        return result, result.get('data_date', 'desconocida')
+    if args.command == 'top' and args.category not in CATEGORIES:
+        raise Failure('categoría desconocida; válidas: ' + ', '.join(CATEGORIES), 1)
+    data, meta = load_data(cache, base, args.command in ('ours', 'top'), getattr(args, 'no_sync', False))
+    if args.command == 'ours':
+        result = ours_rows(data, channels)
+    elif args.command == 'top':
+        if args.local:
+            ctx = local_context(cache, local_options(load_local(channel_path), args), args.no_sync)
+            candidates = top_rows(data, channels, args.category, args.ours, len(data['models']))
+            result = local_rows([r for r in candidates if r.get('huggingFaceId')], ctx, args.top, args.all_sizes)
+        else:
+            result = top_rows(data, channels, args.category, args.ours, args.top)
+    elif args.command == 'show':
+        result = find_model(data, channels, args.query, args.all)
+        if result.get('huggingFaceId'):
+            ctx = local_context(cache, load_local(channel_path))
+            result = local_annotation(ctx, result, pulled_models(local_snapshot(ctx)))
+    else:
+        result = dict(cache_status(cache, meta, data, channel_path, channels),
+                      local=local_status(cache, load_local(channel_path)))
+    if not args.json:
+        if args.command == 'top' and args.local:
+            render_local(result)
+            local_summary(result, ctx, CATEGORIES[args.category])
+        else:
+            render_models(args.command, result)
+    return result, data['generatedAt']
+
+
+def attribution(date):
+    return f'Datos: LLMBenchmark.ai (CC BY 4.0) https://llmbenchmark.ai · data_date {date}'
+
+
+def main(argv=None):
+    raw_args = sys.argv[1:] if argv is None else argv
+    json_mode = '--json' in raw_args and not any(v in raw_args for v in ('-h', '--help'))
+    date = 'desconocida'
+    code = 0
+    command = None
+    try:
+        args = parser().parse_args(raw_args)
+        command = args.command
+        cache, base, channel_path = locations()
+        result, date = execute(args, cache, base, channel_path)
+        if args.json:
+            payload = result
+            if command == 'sync' and isinstance(result, dict):
+                payload = {k: v for k, v in result.items() if k not in ('data', 'meta', 'meta_save_failed')}
+            print(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+        elif args.command == 'sync':
+            print(result['message'])
+        elif args.command == 'status':
+            table(['campo', 'valor'], [(k, ', '.join(v) if isinstance(v, list) else v) for k, v in result.items()])
+            if result['missingCount']:
+                print(f'Aviso: {result["missingCount"]} ids del mapa no existen en el dataset')
+    except Failure as exc:
+        print(f'bridge-models: {exc}', file=sys.stderr)
+        code = exc.code
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f'bridge-models: error local: {exc}', file=sys.stderr)
+        code = 2
+    finally:
+        if not json_mode or code:
+            footer = ('Escaneo: ' + date) if command == 'scan' else attribution(date)
+            print(footer, file=sys.stderr if code else sys.stdout)
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())

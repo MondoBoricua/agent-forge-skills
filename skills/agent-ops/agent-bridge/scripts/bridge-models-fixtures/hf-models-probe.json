@@ -1,0 +1,56 @@
+{
+ "Qwen/Qwen3.8-27B": {
+  "params": 27781427952,
+  "tags_gguf": false,
+  "pipeline": "image-text-to-text",
+  "ratelimit": null
+ },
+ "google/gemma-4-31B-it": {
+  "params": 31273088876,
+  "tags_gguf": false,
+  "pipeline": "image-text-to-text",
+  "ratelimit": null
+ },
+ "google/gemma-4-26B-A4B-it": {
+  "params": 25805936206,
+  "tags_gguf": false,
+  "pipeline": "image-text-to-text",
+  "ratelimit": null
+ },
+ "Qwen/Qwen3.6-35B-A3B": {
+  "params": 35951822704,
+  "tags_gguf": false,
+  "pipeline": "image-text-to-text",
+  "ratelimit": null
+ },
+ "zai-org/GLM-5.3-Flash": {
+  "params": 321323031390,
+  "tags_gguf": false,
+  "pipeline": "image-text-to-text",
+  "ratelimit": null
+ },
+ "openai/gpt-oss-120b": {
+  "params": 116829156672,
+  "tags_gguf": false,
+  "pipeline": "text-generation",
+  "ratelimit": null
+ },
+ "openai/gpt-oss-20b": {
+  "params": 20914757184,
+  "tags_gguf": false,
+  "pipeline": "text-generation",
+  "ratelimit": null
+ },
+ "Qwen/Qwen3.8-Flash-Next": {
+  "params": 179999981459,
+  "tags_gguf": false,
+  "pipeline": "image-text-to-text",
+  "ratelimit": null
+ },
+ "mistralai/Mistral-Large-4-1T-A52B": {
+  "params": null,
+  "tags_gguf": false,
+  "pipeline": "image-text-to-text",
+  "ratelimit": null
+ }
+}

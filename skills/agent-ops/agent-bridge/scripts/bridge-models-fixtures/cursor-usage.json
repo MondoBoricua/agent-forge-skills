@@ -1,0 +1,39 @@
+{
+  "cursor": {
+    "windows": [
+      {
+        "agent": "cursor",
+        "bucket": "Included",
+        "window": "mes",
+        "used_pct": 96.0,
+        "remaining_pct": 4.0,
+        "resets_at": "2026-11-19T00:00:00-04:00",
+        "state": "exhausted",
+        "reason": "bucket CLI; cuota individual del modelo no medida"
+      },
+      {
+        "agent": "cursor",
+        "bucket": "Auto",
+        "window": "mes",
+        "used_pct": 97.0,
+        "remaining_pct": 3.0,
+        "resets_at": "2026-11-19T00:00:00-04:00",
+        "state": "exhausted",
+        "reason": "bucket CLI; cuota individual del modelo no medida"
+      },
+      {
+        "agent": "cursor",
+        "bucket": "API",
+        "window": "mes",
+        "used_pct": 64.0,
+        "remaining_pct": 36.0,
+        "resets_at": "2026-11-19T00:00:00-04:00",
+        "state": "available",
+        "reason": "bucket CLI; cuota individual del modelo no medida"
+      }
+    ],
+    "on_demand": "Disabled",
+    "paid_fallback": false,
+    "reset_precision": "fecha, hora no publicada"
+  }
+}

@@ -1,0 +1,441 @@
+{
+  "version": 1,
+  "updated": "2026-11-25",
+  "note": "Maps LLMBenchmark.ai model ids to the CLIs this setup runs: an example map, edit it to the CLIs, plans and quota groups you have. agy since 2026-11-21: gemini-4-neon-high is serious tier next to gemini-4-argon-high, gemini-4-neon-medium is daily next to Hydrogen low/medium (benchmark + trial + measured quota group; see the Neon entry); orchestrator ids are candidates. Codex daily/serious defaults are gpt-6.2-sol and gpt-6.2-astra since 2026-11-17; gpt-6.1-sol and gpt-6-astra are fallbacks (explicit preference only unless promoted).  cli ids: codex (codex exec -m), cursor (cursor-agent --model; default composer-*, grok-* only as fallback), agy (agy --model), claude (Claude Code /model or subagent), zcode (Z.ai coding plan), opencode (opencode run -m), dsh (DeepSeek headless), grok (Grok Build CLI via grok-headless). role: cheap-default | serious | candidate | fallback | avoid (nominal_price {inputPerM,outputPerM} on an entry = owner-assigned price, used only when the dataset has none; tier = policy override, a tier name for every variant or {effort: tier}, unlisted efforts are explicit-only. Serious tier (complex): Fable, Astra, Opus, Argon; daily (intermediate/review/audit): Composer, Hydrogen, Sonnet, Sol; trivial: Haiku) claude-zai = Claude Code pointed at api.z.ai (Fold wrapper claude-zai, Mac alias claude-zai). cipher = Cipher (Hermes on a Proxmox homelab node, provider openai-codex; candidate).",
+  "models": {
+    "openai/gpt-6.2-sol": [
+      {
+        "cli": "codex",
+        "id": "gpt-6.2-sol",
+        "role": "cheap-default",
+        "quota_bucket": "codex"
+      }
+    ],
+    "openai/gpt-6.2-astra": [
+      {
+        "cli": "codex",
+        "id": "gpt-6.2-astra",
+        "role": "serious",
+        "quota_bucket": "codex"
+      }
+    ],
+    "openai/gpt-6.1-sol": [
+      {
+        "cli": "codex",
+        "id": "gpt-6.1-sol",
+        "role": "fallback",
+        "quota_bucket": "codex"
+      },
+      {
+        "cli": "cipher",
+        "id": "gpt-6.1-sol",
+        "role": "candidate",
+        "host": "homelab",
+        "provider": "openai-codex",
+        "quota_source": "codex",
+        "quota_note": "Hypothesis: shares the user's Codex quota; not measured in Hermes",
+        "availability_check": "/usr/bin/ssh -o RemoteCommand=none -o BatchMode=yes -o ConnectTimeout=8 homelab true && /usr/bin/ssh -o RemoteCommand=none -o BatchMode=yes -o ConnectTimeout=8 homelab hermes status",
+        "command": "/usr/bin/ssh -o RemoteCommand=none homelab 'cd /root; TERM=xterm timeout 180 hermes -z \"$(cat brief)\" --pass-session-id'",
+        "note": "Cipher (SOUL.md), Hermes Agent v0.22.4 on pve; homelab skills. Candidate pending more independently accepted results.",
+        "default": true,
+        "quota_bucket": "codex"
+      }
+    ],
+    "openai/gpt-6-astra": [
+      {
+        "cli": "codex",
+        "id": "gpt-6-astra",
+        "role": "fallback",
+        "quota_bucket": "codex"
+      }
+    ],
+    "openai/gpt-6.1-terra": [
+      {
+        "cli": "codex",
+        "id": "gpt-6.1-terra",
+        "role": "candidate",
+        "note": "listed 2026-11-02, untested",
+        "quota_bucket": "codex"
+      }
+    ],
+    "openai/gpt-6-luna": [
+      {
+        "cli": "codex",
+        "id": "gpt-6-luna",
+        "role": "avoid",
+        "note": "weak on agentic (AA index 31)",
+        "quota_bucket": "codex"
+      }
+    ],
+    "google/gemini-4-argon": [
+      {
+        "cli": "agy",
+        "id": "gemini-4-argon-{low,medium,high}",
+        "role": "cheap-default",
+        "tier": {
+          "high": "complex"
+        },
+        "note": "listed 2026-11-02; -low tested on a real review 2026-11-03 → was agy cheap default ; since 2026-11-16 selectable and auto-eligible on its own smaller quota group but no longer the agy default (Hydrogen is); -high untested",
+        "quota_group": "Gemini 4 Argon"
+      }
+    ],
+    "google/gemini-4-hydrogen": [
+      {
+        "cli": "agy",
+        "id": "gemini-4-hydrogen-{low,medium,high,xhigh}",
+        "role": "cheap-default",
+        "tier": {
+          "low": "intermediate",
+          "medium": "intermediate"
+        },
+        "note": "released 2026-11-12; everyday agy default since 2026-11-16 (owner's decision) because it draws from the large Gemini Models bucket (measured 2026-11-12: 7-day usage 23 -> 24 % after one request, Argon group stayed at 100 %). Same-day review arena on a commit with 4 known defects (one run each): -high 4/4 in 147 s, -xhigh 3/4 in 286 s, -medium 2/4 in 59 s, -low 2/4 in 35 s but wrong merge verdict (-low and -xhigh only with explicit --prefer)",
+        "default_model": "gemini-4-hydrogen-medium",
+        "quota_group": "Gemini Models"
+      }
+    ],
+    "google/gemini-4-carbon": [
+      {
+        "cli": "agy",
+        "id": "gemini-4-carbon-{low,medium,high}",
+        "role": "candidate",
+        "note": "released 2026-11-10 (dataset), first seen in agy 1.5.17 by the weekly scan on 2026-11-25. Benchmark (LLMBenchmark data 2026-11-24, published, not measured here): aa_intelligence_index 60, aa_terminal_bench_4 0.6515, aa_frontiercode_2 0.4056 -> capability 55.2 (Neon 56.5, Hydrogen 49.0, Argon 44.4); $2/$10 per M vs Neon $3/$15. Trial measured 2026-11-25 (same brief and pinned commit de7ad0a as the Neon trial, 4 known defects, one run each, in parallel): -high 4/4 in 601 s (three times neon-high), -medium 3/4 in 342 s and -low 3/4 in 162 s (both missed the exited-agent sticky startArgv defect). Verdict: candidate, explicit --prefer only. It shares the Gemini Models bucket with Neon and loses to it on every axis the subscription cares about: neon-high found the same 4/4 in 207 s with higher capability, neon-medium 4/4 in 110 s; the lower API price does not count on a subscription. Re-evaluate if it gets its own quota group or a newer dataset row. Quota: the 5 runs of that day (3 Carbon + 2 orchestrators) moved Gemini Models 5 h 8 -> 42 % and 7 d 5 -> 14 %; the per-model split was not measured",
+        "quota_group": "Gemini Models"
+      }
+    ],
+    "google/gemini-4-neon": [
+      {
+        "cli": "agy",
+        "id": "gemini-4-neon-{low,medium,high,xhigh}",
+        "role": "cheap-default",
+        "tier": {
+          "medium": "intermediate",
+          "high": "complex"
+        },
+        "note": "released 2026-11-18, listed in agy 1.5.14. Promoted 2026-11-21 from benchmark + trial + quota. Benchmark (LLMBenchmark, published, not measured here): aa_intelligence_index 61.4, second of our channels after gpt-6.2-astra 62.1; Argon 50.4, Hydrogen 53.9. Trial measured 2026-11-21 (same brief and pinned commit de7ad0a as the Hydrogen trial, 4 known defects, one run each, in parallel): -medium 4/4 in 110 s, -high 4/4 in 207 s, -xhigh 4/4 in 334 s, -low 2/4 in 71 s. -low and -xhigh only with explicit --prefer. Heavy on quota: the 5 Neon runs (4 levels + Orchestrator Neon) moved Gemini Models 5 h 5 -> 24 % and 7 d 3 -> 8 %",
+        "quota_group": "Gemini Models"
+      }
+    ],
+    "google/antigravity-orchestrator": [
+      {
+        "cli": "agy",
+        "id": "gemini-pro-orchestrator",
+        "role": "candidate",
+        "note": "Orchestrator (Carbon): planner + executor pair, the unsuffixed orchestrator id since agy 1.5.17. Trial 2026-11-25: 4/4 in 173 s, the fastest 4/4 of that day's five runs (carbon-high alone took 601 s). One run only; not auto-picked, use with explicit --prefer",
+        "quota_group": "Gemini Models"
+      },
+      {
+        "cli": "agy",
+        "id": "gemini-pro-orchestrator-neon",
+        "role": "candidate",
+        "note": "Orchestrator (Neon): planner + executor pair. Trial 2026-11-21: 4/4 in 321 s, same findings as neon-high, slower. Not auto-picked",
+        "quota_group": "Gemini Models"
+      },
+      {
+        "cli": "agy",
+        "id": "gemini-pro-orchestrator-argon",
+        "role": "candidate",
+        "note": "Orchestrator (Argon). Listed as gemini-pro-orchestrator-g1-pro until agy 1.5.14; agy 1.5.17 lists it as gemini-pro-orchestrator-argon. Trials: 2026-11-21 4/4 in 357 s (old id), 2026-11-25 4/4 in 256 s. 2026-11-12 it failed with 429 while the Argon group was exhausted. Not auto-picked",
+        "quota_group": "Gemini 4 Argon"
+      }
+    ],
+    "google/gemini-3.8-flash": [
+      {
+        "cli": "agy",
+        "id": "gemini-3.8-flash-{low,medium,high}",
+        "role": "fallback",
+        "tier": {
+          "low": "intermediate",
+          "medium": "intermediate"
+        },
+        "fallback_priority": 2,
+        "note": "was cheap-default until 2026-11-03; fallback if argon fails/unavailable",
+        "quota_group": "Gemini Models"
+      }
+    ],
+    "anthropic/claude-fable-5.1": [
+      {
+        "cli": "claude",
+        "id": "claude-fable-5-1",
+        "role": "serious",
+        "auto_select": false,
+        "note": "the brain; delegates. Protected (never auto-selected, explicit --prefer or --justify only) while its specific 50 % weekly cap is not measurable by agent-usage (the reading has no Fable window; support.claude.com/en/articles/15424964). Remove auto_select when a Fable window is observed in the reading and added to its quota windows.",
+        "quota_bucket": "seven_day",
+        "quota_buckets": [
+          "seven_day",
+          "five_hour",
+          "seven_day_opus"
+        ]
+      }
+    ],
+    "anthropic/claude-opus-5.5": [
+      {
+        "cli": "claude",
+        "id": "claude-opus-5-5",
+        "role": "serious",
+        "quota_bucket": "seven_day",
+        "quota_buckets": [
+          "seven_day",
+          "five_hour",
+          "seven_day_opus"
+        ]
+      },
+      {
+        "cli": "agy",
+        "id": "claude-opus-5-5-{low,medium,high}",
+        "role": "candidate",
+        "note": "listed in agy 2026-11-02",
+        "quota_group": "Claude and GPT models"
+      },
+      {
+        "cli": "cursor",
+        "id": "claude-opus-5-5-*",
+        "role": "avoid",
+        "note": "API bucket",
+        "quota_bucket": "API"
+      }
+    ],
+    "anthropic/claude-sonnet-5.5": [
+      {
+        "cli": "claude",
+        "id": "claude-sonnet-5-5",
+        "role": "cheap-default",
+        "default_for": [
+          "intermediate",
+          "complex",
+          "audit",
+          "review"
+        ],
+        "quota_bucket": "seven_day",
+        "quota_buckets": [
+          "seven_day",
+          "five_hour",
+          "seven_day_sonnet"
+        ]
+      },
+      {
+        "cli": "agy",
+        "id": "claude-sonnet-5-5-{low,medium,high}",
+        "role": "candidate",
+        "quota_group": "Claude and GPT models"
+      },
+      {
+        "cli": "cursor",
+        "id": "claude-sonnet-5-5-*",
+        "role": "avoid",
+        "note": "API bucket",
+        "quota_bucket": "API"
+      }
+    ],
+    "anthropic/claude-haiku-5.5": [
+      {
+        "cli": "claude",
+        "id": "claude-haiku-5-5",
+        "role": "cheap-default",
+        "note": "subagent: read-only and verification work",
+        "default_for": [
+          "trivial"
+        ],
+        "quota_bucket": "seven_day",
+        "quota_buckets": [
+          "seven_day",
+          "five_hour"
+        ]
+      }
+    ],
+    "x-ai/grok-4.7": [
+      {
+        "cli": "grok",
+        "id": "grok-4.7-{low,medium,high}",
+        "role": "cheap-default",
+        "note": "Grok Build CLI via grok-headless (2026-11-09: Grok's first channel); quota not reported by agent-usage, so unknown until measured: only with an explicit --prefer grok; -low only with explicit model preference",
+        "default_model": "grok-4.7-medium"
+      },
+      {
+        "cli": "cursor",
+        "id": "grok-4.7-medium-fast",
+        "role": "fallback",
+        "note": "2026-11-09: inside Cursor the default is composer-*; grok-* in Cursor only as fallback when Grok Build CLI is unavailable or fails (explicit --prefer only)",
+        "quota_bucket": "Included"
+      },
+      {
+        "cli": "cursor",
+        "id": "grok-4.7-xhigh",
+        "role": "fallback",
+        "note": "same rule as grok-4.7-medium-fast: Cursor fallback only (explicit --prefer only)",
+        "quota_bucket": "Included"
+      }
+    ],
+    "z-ai/glm-5.3": [
+      {
+        "cli": "zcode",
+        "id": "GLM-5.3",
+        "role": "cheap-default",
+        "note": "Z.ai Coding Plan; CLI 3.17.2 (agent 0.17.1), updated 2026-11-06; Mac alias runs the TUI in yolo, headless -p is yolo by default; usable by agent-bridge when it fits (2026-11-06); quota not measured",
+        "default": true
+      },
+      {
+        "cli": "opencode",
+        "id": "opencode/glm-5.3-free",
+        "role": "candidate"
+      },
+      {
+        "cli": "claude-zai",
+        "id": "glm-5.3[1m]",
+        "note": "Z.ai Coding Plan through Claude Code (claude-zai -p); Fold = ai zai; same key works on the Mac (ZAI_CODING_PLAN_API_KEY_FOLD)",
+        "role": "cheap-default",
+        "default": true
+      },
+      {
+        "cli": "opencode",
+        "id": "zai-coding-plan/glm-5.3",
+        "note": "Z.ai Coding Plan via opencode auth (Fold, measured 2026-11-03)",
+        "role": "candidate"
+      }
+    ],
+    "z-ai/glm-5.3-flash": [
+      {
+        "cli": "zcode",
+        "id": "GLM-5.3-Flash",
+        "role": "cheap-default",
+        "note": "CLI 3.17.2 (agent 0.17.1), updated 2026-11-06; Mac alias runs the TUI in yolo, headless -p is yolo by default; usable by agent-bridge when it fits (2026-11-06); quota not measured"
+      },
+      {
+        "cli": "opencode",
+        "id": "opencode/glm-5.3-flash-free",
+        "role": "cheap-default",
+        "note": "free"
+      },
+      {
+        "cli": "claude-zai",
+        "id": "glm-5.3-flash[1m]",
+        "note": "haiku slot of claude-zai",
+        "role": "candidate"
+      },
+      {
+        "cli": "opencode",
+        "id": "zai-coding-plan/glm-5.3-flash",
+        "role": "candidate"
+      }
+    ],
+    "deepseek/deepseek-v4.1-flash": [
+      {
+        "cli": "dsh",
+        "id": "deepseek-flash",
+        "role": "cheap-default"
+      }
+    ],
+    "deepseek/deepseek-v4-pro": [
+      {
+        "cli": "dsh",
+        "id": "deepseek-v4-pro",
+        "role": "candidate"
+      }
+    ],
+    "openai/gpt-5.6-luna": [
+      {
+        "cli": "copilot",
+        "id": "auto (gpt-5.6-luna)",
+        "role": "marginal",
+        "note": "only model in this Copilot plan (free_educational_quota, 200 premium requests/month); measured 2026-11-03",
+        "quota_bucket": "premium_interactions"
+      },
+      {
+        "cli": "codex",
+        "id": "gpt-5.6-luna",
+        "role": "avoid",
+        "note": "listed by `codex debug models` 2026-11-21; previous generation, superseded by gpt-6.2-sol/astra. Registered so the weekly scan only reports new ids",
+        "quota_bucket": "codex"
+      }
+    ],
+    "cursor/composer-2.5": [
+      {
+        "cli": "cursor",
+        "id": "composer-2.5",
+        "role": "cheap-default",
+        "default": true,
+        "nominal_price": {
+          "inputPerM": 1,
+          "outputPerM": 5
+        },
+        "note": "Cursor default (2026-11-09). Catalog-only CLI model from the measured bridge/Ally recipes; absent from LLMBenchmark.ai. Benchmark scores unknown. nominal_price is NOMINAL (assigned by the owner on 2026-11-16, not measured) and applies only while the dataset has no price for this model.",
+        "quota_bucket": "Auto"
+      },
+      {
+        "cli": "cursor",
+        "id": "composer-2.5-fast",
+        "role": "candidate",
+        "note": "listed by cursor-agent 2026-11-21; faster variant, price and quality not measured. Explicit preference only"
+      }
+    ],
+    "openai/gpt-6-sol": [
+      {
+        "cli": "codex",
+        "id": "gpt-6-sol",
+        "role": "avoid",
+        "note": "listed by `codex debug models` 2026-11-21; previous generation, superseded by gpt-6.2-sol/astra. Registered so the weekly scan only reports new ids",
+        "quota_bucket": "codex"
+      }
+    ],
+    "openai/gpt-5.6-sol": [
+      {
+        "cli": "codex",
+        "id": "gpt-5.6-sol",
+        "role": "avoid",
+        "note": "listed by `codex debug models` 2026-11-21; previous generation, superseded by gpt-6.2-sol/astra. Registered so the weekly scan only reports new ids",
+        "quota_bucket": "codex"
+      }
+    ],
+    "openai/gpt-5.6-terra": [
+      {
+        "cli": "codex",
+        "id": "gpt-5.6-terra",
+        "role": "avoid",
+        "note": "listed by `codex debug models` 2026-11-21; previous generation, superseded by gpt-6.2-sol/astra. Registered so the weekly scan only reports new ids",
+        "quota_bucket": "codex"
+      }
+    ],
+    "openai/codex-internal": [
+      {
+        "cli": "codex",
+        "id": "gpt-reserve",
+        "role": "avoid",
+        "note": "listed by `codex debug models` 2026-11-21; not a model to delegate to (purpose not documented here)",
+        "quota_bucket": "codex"
+      },
+      {
+        "cli": "codex",
+        "id": "codex-auto-review",
+        "role": "avoid",
+        "note": "listed by `codex debug models` 2026-11-21; internal review model, not a delegation target",
+        "quota_bucket": "codex"
+      }
+    ],
+    "openai/gpt-oss-120b": [
+      {
+        "cli": "agy",
+        "id": "gpt-oss-120b-medium",
+        "role": "avoid",
+        "note": "listed in agy since 2026-11-02; open-weights model, never tried; a pasted note says agy drops it on 2026-11-30 (not verified)",
+        "quota_group": "Claude and GPT models"
+      }
+    ]
+  },
+  "local": {
+    "name": "Local Ollama",
+    "ollama_host": "http://127.0.0.1:11434",
+    "vram_gb": [
+      24,
+      24
+    ],
+    "ram_gb": 76,
+    "usable_vram_fraction": 0.9,
+    "offload_ram_fraction": 0.6,
+    "ollama_name_overrides": {
+      "z-ai/glm-5.3-flash": null,
+      "openai/gpt-oss-20b": "gpt-oss:20b",
+      "openai/gpt-oss-120b": "gpt-oss:120b",
+      "qwen/qwen3.8-27b": "qwen3.8:27b",
+      "google/gemma-4-31b-it": "gemma4:31b"
+    }
+  }
+}
