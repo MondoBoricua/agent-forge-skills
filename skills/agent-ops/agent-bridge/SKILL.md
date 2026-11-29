@@ -74,7 +74,10 @@ individual channels and tmux sessions.
   - The full checks run once, by whoever produced the final tree of the delivery, with the tree
     clean. Save the raw output beside the report as `raw-checks.txt`, headed by the command, the
     exit code, and `git rev-parse HEAD`.
-  - The layer above reads that file instead of re-running. When `git rev-parse HEAD` matches the
+  - The layer above checks that file instead of re-running, and reads only its header
+    (`head -n 5`), never the whole output: a large log read in full costs the same context as
+    running the suite again. Only on a failed exit code read more, and then the tail
+    (`tail -n 40`) or a `grep` for the failing test. When `git rev-parse HEAD` matches the
     recorded commit and `git status --porcelain` is empty, the run counts. Spend the effort on
     what a test run does not show: the diff against the brief and one live check of the
     requested behavior.
