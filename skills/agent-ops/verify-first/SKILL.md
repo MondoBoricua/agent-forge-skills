@@ -32,6 +32,9 @@ Before claiming success, impossibility, or absence:
   verified. Distinguish reported results from checks performed here. Exception: a recorded check
   run counts as checked when the `raw-checks.txt` header matches `git rev-parse HEAD` and the
   tree is clean; do not re-run it (re-run reasons are in `agent-bridge`).
+- Verify configuration pushed to a remote host from that host itself (for example, test SSH
+  config or key authorization by running the connection from the target machine, not only by
+  reading the file locally).
 
 Optional audit hooks may record compliance or warn about shell failures. Their presence and
 behavior must be inspected locally; never assume that a reminder enforces the rule.

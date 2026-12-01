@@ -63,9 +63,11 @@ If nothing fits, report the concrete search and continue normally.
 
 Promotion to ACTIVE requires explicit authorization. After inspecting both source and
 destination, move the selected directory from `~/.agents/skills-library/` to
-`~/.agents/skills/`. If the installation uses a synchronization command, run its documented
-sync procedure; do not assume a particular private sync utility exists. Demotion reverses
-the move. Keep version control and backups consistent with the local installation.
+`~/.agents/skills/`. Do not keep the same skill name in both `~/.agents/skills/` and
+`~/.agents/skills-library/` at the same time. If the installation uses a synchronization
+command, run its documented sync procedure; do not assume a particular private sync utility
+exists. Demotion reverses the move. Keep version control and backups consistent with the
+local installation.
 
 ## Report
 

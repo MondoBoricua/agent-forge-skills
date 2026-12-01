@@ -162,5 +162,50 @@ rc,w=claude_reason()
 seven=[x for x in w if x['bucket']=='seven_day'][0]
 assert rc==0 and seven['used_pct']==41 and seven['state']=='available',(rc,w)
 print('PASS: a valid token and a 200 answer still produce the windows')
+# Linux/Termux route: the same JSON in <config dir>/.credentials.json, used when `security` is absent (forced here
+# because the macOS test host has it). Fake files and a fake curl only; the token must never reach any output.
+def cred_file(d,expires_ms,mode):
+ d.mkdir(exist_ok=True); f=d/'.credentials.json'
+ f.write_text(json.dumps({"claudeAiOauth":{"accessToken":"synthetic-file-token","expiresAt":expires_ms}})); f.chmod(mode); return f
+def file_route(agent,cfg_dir,force=True):
+ e=dict(env,HOME=str(tmp))
+ e.pop('CLAUDE_CONFIG_DIR',None)
+ e['CLAUDE_CONFIG_DIR']=str(cfg_dir)
+ if force: e['AGENT_USAGE_FORCE_FILE_CREDS']='1'
+ r=subprocess.run(['bash',str(root/'agent-usage'),'--only',agent,'--json'],env=e,capture_output=True,text=True,timeout=30)
+ assert 'synthetic' not in r.stdout+r.stderr,'a token reached the output'
+ return r.returncode,json.loads(r.stdout)[agent]['windows']
+usage_ok=json.dumps({"seven_day":{"utilization":22,"resets_at":"2099-01-01T00:00:00Z"}})
+curl_log.write_text(''); creds(past); answer(200,usage_ok)  # a Keychain stub that must NOT be consulted on this route
+sec.write_text("#!/usr/bin/env bash\nexit 99\n")
+f=cred_file(tmp/'cfg-ok',future,0o600)
+rc,w=file_route('claude',tmp/'cfg-ok')
+seven=[x for x in w if x['bucket']=='seven_day'][0]
+assert rc==0 and seven['used_pct']==22 and curl_log.read_text()=='x',(rc,w)
+print('PASS: without security the 600 credentials file feeds the same query and windows')
+curl_log.write_text(''); cred_file(tmp/'cfg-old',past,0o600)
+rc,w=file_route('claude',tmp/'cfg-old')
+assert rc==1 and w[0]['reason']==expired_text and curl_log.read_text()=='',(rc,w)
+print('PASS: an expired token in the file reports an expired session without any request')
+answer(401,'{}'); curl_log.write_text(''); cred_file(tmp/'cfg-401',future,0o600)
+rc,w=file_route('claude',tmp/'cfg-401')
+assert rc==1 and w[0]['reason']==expired_text and curl_log.read_text()=='x',(rc,w)
+print('PASS: a 401 on the file route is an expired session')
+answer(200,usage_ok); curl_log.write_text(''); cred_file(tmp/'cfg-group',future,0o640)
+rc,w=file_route('claude',tmp/'cfg-group')
+assert rc==1 and w[0]['reason']=='falta ~/cfg-group/.credentials.json (permisos 600)' and curl_log.read_text()=='',(rc,w)
+cred_file(tmp/'cfg-other',future,0o604)
+rc,w=file_route('claude',tmp/'cfg-other')
+assert rc==1 and w[0]['reason'].startswith('falta ') and curl_log.read_text()=='',(rc,w)
+print('PASS: a credentials file readable by group or others is refused unread, as a missing prerequisite')
+rc,w=file_route('claude',tmp/'cfg-none')
+assert rc==1 and w[0]['reason']=='falta ~/cfg-none/.credentials.json' and curl_log.read_text()=='',(rc,w)
+print('PASS: a missing credentials file reports only its path')
+# macOS route unchanged: with security present the file is never read, even a group-readable one.
+for n,t in keep.items(): (tmp/'bin'/n).write_text(t)
+creds(future); answer(200,usage_ok); curl_log.write_text('')
+rc,w=file_route('claude',tmp/'cfg-group',force=False)
+assert rc==0 and [x for x in w if x['bucket']=='seven_day'][0]['used_pct']==22 and curl_log.read_text()=='x',(rc,w)
+print('PASS: with security present the Keychain stays the only source')
 for n,t in keep.items(): (tmp/'bin'/n).write_text(t)
 PY

@@ -161,3 +161,7 @@ Verification tied to revision (D6), addition:
 Atomic write rule, addition:
 
 > Before renaming a temporary brief or JSON/JSONL state file, re-read its content, require exact equality with the intended serialized content (including length), and parse it; reject a mismatch (including truncation to empty), invalid serialization or a failed re-read and remove the temporary without replacing the prior destination. Journal read/write/repair failures return controlled exit 2 with `journal_write_failed`; pending effects remain recoverable by reconcile/replay. Briefs must also pass contract validation. Exclusive lock files retain `open(wx)` and are re-read/parsed before acquisition succeeds; invalid lock writes are cleaned up. Daily logs and `.corrupt-*` forensic copies are not JSON state.
+
+### Delegation registry (`bridge-models delegate`)
+
+`bridge-handoff` keeps the contract of one task (states, verification, acceptance). The **outcome history the selector learns from** is separate and lives in the delegation registry: `bridge-models delegate open|start|close|check|list|show|stats|amend|record|sync`, store `~/.local/state/agent-bridge/delegations` (shared optionally between machines). Commands, result categories, and exit codes: `SKILL.md` → "Delegation registry".

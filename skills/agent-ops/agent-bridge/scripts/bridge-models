@@ -22,6 +22,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+# A symlink in ~/.local/bin must load the registry from the installed skill.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bridge_delegations as delegations
+
 SCAN_OUTPUT_ERROR = 'salida no reconocida'
 _PROCESS_SCAN_ATTEMPTED = False
 
@@ -64,9 +68,13 @@ class Failure(Exception):
         self.code = code
 
 
+class UsageError(Failure):
+    pass
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        raise Failure('argumentos: ' + message, 1)
+        raise UsageError('argumentos: ' + message, 1)
 
     def format_help(self):
         return super().format_help().replace('usage:', 'Uso:').replace(
@@ -554,7 +562,7 @@ def nonnegative(value):
 
 
 def parser():
-    root = Parser(usage='bridge-models <sync|recommend|ours|top|show|status|select|scan|block|unblock> ...',
+    root = Parser(usage='bridge-models <sync|recommend|ours|top|show|status|select|scan|block|unblock|delegate> ...',
                   description='Consulta benchmarks de modelos de LLMBenchmark.ai sin claves.')
     root.add_argument('--json', action='store_true', help='salida JSON cruda')
     commands = root.add_subparsers(dest='command', required=True, title='Comandos')
@@ -562,7 +570,7 @@ def parser():
                         ours='modelos de nuestros canales', top='ranking local por categoría',
                         show='ficha local de un modelo', status='estado del cache y del mapa',
                         select='elige ejecutor y revisor con cuota local; no lanza agentes',
-                        scan='lista modelos de los CLIs y detecta ids sin mapa',
+                        delegate='registro de delegaciones', scan='lista modelos de los CLIs y detecta ids sin mapa',
                         block='registra un bloqueo de cuota local', unblock='retira un bloqueo local explícitamente')
     subs = {}
     for name, description in descriptions.items():
@@ -589,6 +597,7 @@ def parser():
         subs[name].add_argument('target', help='canal:modelo concreto del mapa')
     subs['block'].add_argument('--until', required=True, help='reinicio ISO con zona horaria')
     subs['block'].add_argument('--reason', required=True, help='motivo observado, p. ej. quota reached')
+    delegations.add_commands(subs['delegate'], selection_flags, default_select_host())
     selection_flags(subs['select'])
     local_flags(subs)
     return root
@@ -1020,6 +1029,8 @@ def detect_local_host():
         return 'mac'
     if system == 'windows':
         return 'ally'
+    if system == 'linux' and Path('/etc/pve').is_dir():
+        return 'proxmox'
     if system == 'linux' and os_release_id() == 'omarchy':
         return 'omarchy'
     return None
@@ -1045,7 +1056,7 @@ def ssh_bin():
     mac_path = Path('/usr/bin/ssh')
     if mac_path.is_file():
         return str(mac_path)
-    found = shutil.which('ssh')
+    found = shutil.which('ssh') or installed_bin('ssh')
     return found or 'ssh'
 
 
@@ -1130,43 +1141,45 @@ def parse_usage(raw):
     return result
 
 
+def usage_problem(args, detail):
+    args.usage_error = 'cuota desconocida ≠ libre: ' + detail
+    warning(args.usage_error)
+    return {}
+
+
 def usage_snapshot(args):
     if args.usage:
         return parse_usage(sys.stdin.read() if args.usage == '-' else Path(args.usage).read_text())
-    if args.host == 'proxmox':
-        warning('cuota de Cipher no medida; proporcionar --usage; sólo se imprimen los chequeos del nodo')
-        return {}
-    local = detect_local_host()
-    if local is None:
-        # Legacy cuando no se detecta host: mac local, el resto por ssh
-        if args.host == 'mac':
-            command = ['agent-usage', '--json']
-        else:
-            target = args.host if args.host in ('fold', 'omarchy') else 'xbox-ally'
-            command = [ssh_bin(), '-o', 'RemoteCommand=none', '-o', 'ConnectTimeout=8',
-                       target, 'agent-usage --json']
-    elif args.host == local:
-        agent_usage = shutil.which('agent-usage')
+    local = detect_local_host() or 'mac'
+    if args.host == local:
+        agent_usage = agent_usage_bin()
         if not agent_usage:
-            warning('cuota desconocida ≠ libre: agent-usage no disponible en este host; usa --usage')
-            return {}
+            return usage_problem(args, 'agent-usage no disponible en este host; usa --usage')
         command = [agent_usage, '--json']
-    elif args.host == 'mac':
-        mac_ssh = os.environ.get('BRIDGE_MODELS_MAC_SSH', 'mac-sh').strip() or 'mac-sh'
-        command = [ssh_bin(), '-o', 'RemoteCommand=none', '-o', 'ConnectTimeout=8',
-                   mac_ssh, 'agent-usage --json']
+        if os.name != 'nt' or Path(agent_usage).suffix.lower() not in ('.cmd', '.bat', '.exe'):
+            bash = installed_bin('bash')
+            if not bash:
+                return usage_problem(args, 'falta bash para ejecutar agent-usage; usa --usage')
+            command.insert(0, bash)
+    elif args.host == 'proxmox':
+        return usage_problem(args, 'cuota de Cipher no medida; proporcionar --usage; sólo se imprimen los chequeos del nodo')
     else:
-        target = args.host if args.host in ('fold', 'omarchy') else 'xbox-ally'
-        command = [ssh_bin(), '-o', 'RemoteCommand=none', '-o', 'ConnectTimeout=8',
-                   target, 'agent-usage --json']
+        aliases = {'mac': os.getenv('BRIDGE_MODELS_MAC_SSH', '').strip() or 'mac-sh', 'ally': 'xbox-ally'}
+        probe = 'tool=$(command -v agent-usage) || { echo "falta agent-usage" >&2; exit 127; }; exec bash "$tool" --json'
+        remote = 'agent-usage --json' if args.host == 'ally' else 'bash -c ' + shlex.quote(probe)
+        command = [ssh_bin(), '-o', 'RemoteCommand=none', '-o', 'ConnectTimeout=8', aliases.get(args.host, args.host), remote]
     try:
-        run = subprocess.run(command, capture_output=True, text=True, timeout=65, check=False)
+        run = subprocess.run(command, capture_output=True, text=True, timeout=65, check=False, env=helper_env())
+        missing = missing_quota_executables(run.stdout) if args.host == local else []
         if run.returncode:
-            raise ValueError('agent-usage exit ' + str(run.returncode))
+            detail = '; '.join(missing + [f'agent-usage exit {run.returncode}: {run.stderr.strip()}'])
+            return usage_problem(args, detail)
+        if missing:
+            args.usage_error = 'cuota desconocida ≠ libre: ' + '; '.join(missing)
+            warning(args.usage_error)
         return parse_usage(run.stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        warning(f'cuota desconocida ≠ libre: {exc}')
-        return {}
+        return usage_problem(args, str(exc))
 
 
 def quota_now():
@@ -1410,11 +1423,11 @@ MODEL_LINE_PARSERS = dict(agy_tab=parse_agy_model_lines, codex_json=parse_codex_
 def run_lister(argv, timeout=30):
     """Ejecuta un listador de modelos; tests parchean esta función."""
     program = argv[0]
-    binary = program if os.path.sep in program else shutil.which(program)
+    binary = program if os.path.sep in program else installed_bin(program)
     if not binary:
-        raise ValueError('binario no encontrado')
+        raise ValueError('binario no encontrado: ' + program)
     run = subprocess.run([binary, *argv[1:]], capture_output=True, text=True, timeout=timeout,
-                         stdin=subprocess.DEVNULL, check=False)
+                         stdin=subprocess.DEVNULL, check=False, env=helper_env())
     if run.returncode:
         raise ValueError('exit ' + str(run.returncode))
     if not run.stdout:
@@ -1731,11 +1744,39 @@ def selection_candidates(data, channels, usage):
     return candidates
 
 
+CHANNEL_BINS = {'cursor': 'cursor-agent', 'grok': 'grok-headless', 'cipher': 'hermes', 'zai': 'claude-zai',
+                'hermes': 'hermes', 'self': None}
+
+
+def launch_target(cli, model):
+    binary = CHANNEL_BINS.get(cli, cli)
+    effort, effort_args = None, []
+    if cli == 'codex':
+        effort, effort_args = 'medium', ['-c', 'model_reasoning_effort=medium']
+    base_model = model
+    if cli == 'grok' and model.rpartition('-')[2] in ('low', 'medium', 'high', 'xhigh'):
+        base_model, _, effort = model.rpartition('-')
+        effort_args = ['--effort', effort]
+    if cli in ('self', 'cipher', 'hermes', 'copilot', 'zcode'):
+        model_args = []
+    elif cli == 'dsh':
+        model_args = ['--profile', 'headless']
+    else:
+        flag = '-m' if cli in ('codex', 'opencode') else '--model'
+        model_args = [flag, base_model]
+    return dict(agent=agent_name(cli), cli=cli, model=model, bin=binary, model_args=model_args,
+                effort=effort, effort_args=effort_args)
+
+
 def host_block(candidate, host):
     agent = candidate['agent']
+    if candidate.get('missing_bin'):
+        return f"host: {candidate['bin']} no está instalado aquí"
     if agent == 'cipher':
         return 'host: Cipher corre en homelab, no en ' + host if host in ('fold', 'ally', 'omarchy') else None
     if host == 'proxmox':
+        if detect_local_host() == host:
+            return None
         return 'host: canal no documentado en el nodo homelab; no ejecutar desde Mac'
     if host != 'mac' and agent not in ('codex', 'cursor', 'agy', 'claude', 'zai', 'opencode'):
         return 'host: canal no documentado en ' + host
@@ -1749,8 +1790,8 @@ def host_block(candidate, host):
 def candidate_blocks(candidate, task_class, host):
     tier = 'intermediate' if task_class in ('audit', 'review') else task_class
     reasons = []
-    if host_block(candidate, host):
-        reasons.append(host_block(candidate, host))
+    if blocked := host_block(candidate, host):
+        reasons.append(blocked)
     if candidate['tier'] != tier:
         reasons.append('capacidad: fuera del escalón ' + tier)
     if candidate['role'] == 'candidate' or candidate['role'] == 'fallback' and not candidate.get('fallback_ready'):
@@ -1774,21 +1815,21 @@ def candidate_blocks(candidate, task_class, host):
     return reasons
 
 
-def delegation_history():
-    """Read the existing local log format; never invent historical scores."""
+def delegation_history(warnings=None):
     explicit = os.environ.get('BRIDGE_MODELS_LOG')
-    paths = [Path(explicit)] if explicit else sorted(Path('data/logs').glob('*.md'))
-    history = {}
-    for path in paths:
-        for line in path.read_text().splitlines():
-            record = line.lstrip().removeprefix('- ').strip(' `')
-            cells = [v.strip().strip('`') for v in record.split('·')]
-            if len(cells) < 5 or cells[3] not in ('aceptado', '2º pase', 'descartado') and not cells[3].startswith('escalado a '):
-                continue
-            key = (agent_name(cells[0]), cells[1])
-            failed, total = history.get(key, (0, 0))
-            history[key] = (failed + (cells[3] != 'aceptado'), total + 1)
-    return {key: failed / total for key, (failed, total) in history.items()}
+    if explicit:
+        try:
+            rows = delegations.legacy_rows([Path(explicit)], agent_name)
+            return delegations.history(delegations.fold(rows))
+        except (OSError, ValueError) as exc:
+            if warnings is not None:
+                warnings.append(f'{explicit}: historial vacío ({exc})')
+            return {}
+    store = delegations.Store()
+    result = delegations.history(store.snapshot())
+    if warnings is not None:
+        warnings.extend(store.warnings)
+    return result
 
 
 def quota_band(candidate, serious=False):
@@ -1927,10 +1968,11 @@ def choose_candidate(candidates, args, history, exclude=None, preference=None, t
             message = 'preferencia no catalogada: ' if ':' in preference else 'canal sin modelo barato/default; indique :MODELO: '
             raise Failure(message + preference, 1)
         # Explicit choice may override tier/unknown with warnings, never known quota blocks, host or independence.
+        unavailable = next((host_block(c, args.host) for c in matches if c.get('missing_bin')), None)
         matches = [c for c in matches if c['agent'] != exclude and not host_block(c, args.host)
                    and not (c['cli'] == 'cursor' and c['role'] == 'avoid')]
         if not matches:
-            raise Failure('preferencia incompatible con host, coste de Cursor o revisor independiente', 1)
+            raise Failure(unavailable or 'preferencia incompatible con host, coste de Cursor o revisor independiente', 1)
         wanted = 'intermediate' if task_class in ('audit', 'review') else task_class
         matches = bare_channel_matches(matches, candidates, preference, wanted, task_class, args, exclude, existing)
         if not matches:
@@ -1997,6 +2039,8 @@ def candidate_command(candidate, host):
         if local == host:
             return inner
         return ssh_bin() + ' -o RemoteCommand=none -o RequestTTY=no ' + host + ' ' + shlex.quote(inner)
+    if host == local == 'proxmox':
+        return command
     script = (
         'Import-Module "$env:USERPROFILE\\Tools\\ai-station\\source\\AiStation.psm1"; '
         'Set-Location -LiteralPath "C:\\ruta\\real\\WORKTREE"; ai run ' + agent + ' '
@@ -2008,8 +2052,96 @@ def candidate_command(candidate, host):
     return ssh_bin() + ' -o RemoteCommand=none xbox-ally ' + ps_line
 
 
+def bin_directories():
+    home = Path.home()
+    yield home / '.local/bin'
+    yield Path('/opt/homebrew/bin')
+    yield Path('/usr/local/bin')
+    if prefix := os.getenv('PREFIX'):
+        yield Path(prefix) / 'bin'
+    yield home / '.local/share/mise/shims'
+    yield home / '.local/share/mise/command-wrappers/bin'
+    versions = home / '.nvm/versions/node'
+    try:
+        installed = [(tuple(map(int, match.groups())), path) for path in versions.iterdir()
+                     if (match := re.fullmatch(r'v?([0-9]+)\.([0-9]+)\.([0-9]+)', path.name)) and path.is_dir()]
+    except OSError:
+        return
+    if installed:
+        yield max(installed)[1] / 'bin'
+
+
+def helper_env():
+    """Amplía sólo el PATH de los procesos hijos, conservando la prioridad del llamador."""
+    env = os.environ.copy()
+    parts = env.get('PATH', os.defpath).split(os.pathsep)
+    for directory in bin_directories():
+        if str(directory) not in parts:
+            parts.append(str(directory))
+    env['PATH'] = os.pathsep.join(parts)
+    return env
+
+
+def agent_usage_bin():
+    sibling = Path(__file__).resolve().with_name('agent-usage')
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    return installed_bin('agent-usage')
+
+
+def missing_quota_executables(raw):
+    """agent-usage oculta stderr por canal; identifica dependencias ausentes sin inventar causas."""
+    if not raw.lstrip().startswith('{'):
+        return []
+    dependencies = {
+        'claude': ('security', 'curl'),
+        'codex': ('codex',), 'cursor': ('tmux', 'cursor-agent'), 'agy': ('agy',),
+        'copilot': ('gh',),
+    }
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return []
+    missing = []
+    for channel, row in payload.items():
+        if not isinstance(row, dict) or not row.get('error'):
+            continue
+        if os.getenv('AGENT_USAGE_' + channel.upper().replace('-', '_') + '_RAW'):
+            continue
+        error = str(row['error'])
+        if error.startswith(('sesión ', 'falta ')):
+            # agent-usage ya dio la causa exacta: no adivinar otra.
+            missing.append(channel + ': ' + error)
+            continue
+        absent = [name for name in dependencies.get(channel, ())
+                  if not installed_bin(name) and not (name == 'security' and sys.platform != 'darwin')]
+        if absent:
+            missing.append(channel + ': falta ' + ', '.join(absent))
+    return missing
+
+
+def installed_bin(binary):
+    if binary and (found := shutil.which(binary)):
+        return os.path.abspath(found)
+    if binary:
+        for directory in bin_directories():
+            path = directory / binary
+            if path.is_file() and os.access(path, os.X_OK):
+                return str(path.absolute())
+    return None
+
+
 def selection_context(candidates, args):
+    local = detect_local_host()
+    installed = {}
     for c in candidates:
+        c.update(launch_target(c['cli'], c['model']))
+        c['bin_path'] = None
+        if args.host == local and (c['cli'] != 'cipher' or local == 'proxmox'):
+            if c['bin'] not in installed:
+                installed[c['bin']] = installed_bin(c['bin'])
+            c['bin_path'] = installed[c['bin']]
+            c['missing_bin'] = not c['bin_path']
         primaries = [p for p in candidates if p['cli'] == c['cli'] == 'agy' and p['tier'] == c['tier']
                      and p['role'] in ('default', 'cheap-default') and not p.get('explicit_only')]
         c['fallback_ready'] = (c['role'] == 'fallback' and bool(primaries)
@@ -2038,6 +2170,8 @@ def selection_warnings(args, executor, reviewer):
     for c in (executor, reviewer):
         if not c:
             continue
+        if c['cli'] in ('zcode', 'dsh'):
+            warnings.append(c['cli'] + ' usa el modelo configurado en el perfil; comprobar: ' + c['model'])
         if c.get('cost_source') == 'nominal':
             warnings.append('precio nominal (no medido): ' + c['cli'] + ':' + c['model'])
         if c.get('auto_select') is False:
@@ -2062,6 +2196,11 @@ def selection_warnings(args, executor, reviewer):
             warnings += ['hipótesis: Cipher comparte la cuota Codex del usuario; no medida en Hermes',
                          'disponibilidad Cipher declarada ' + args.availability.split('=')[1]
                          + '; comprobar (no ejecutado por select): ' + c['availability_check']]
+    if getattr(args, 'host', None) and (args.host != detect_local_host() or any(
+            c and c['cli'] == 'cipher' and args.host != 'proxmox' for c in (executor, reviewer))):
+        warnings.append('host remoto: no se puede comprobar si el bin está instalado allí')
+    if getattr(args, 'usage_error', None):
+        warnings.append(args.usage_error)
     if args.prefer and executor:
         chosen = reviewer if args.executor and reviewer else executor
         warnings += ['preferencia explícita: ' + r for r in candidate_blocks(chosen, args.task_class, args.host)]
@@ -2095,7 +2234,7 @@ def selection_reason(args, direct, executor):
 
 def existing_executor(candidates, args, history, dominated=None):
     if args.executor == 'self':
-        return dict(agent='self', cli='self', model='current', host=args.host, used_pct=None)
+        return dict(launch_target('self', 'current'), host=args.host, used_pct=None)
     return choose_candidate(candidates, args, history, preference=args.executor or args.prefer,
                             existing=bool(args.executor), dominated=dominated)
 
@@ -2106,12 +2245,19 @@ def reviewer_exclusion(executor, args):
     return executor['agent'] if executor else agent_name(args.executor or '')
 
 
+def selection_usage(args):
+    if not hasattr(args, 'quota_snapshot'):
+        args.quota_snapshot = usage_snapshot(args)
+    return args.quota_snapshot
+
+
 def select_agents(args, cache, base, channels):
     selection_preflight(args)
     data, _, benchmark_warnings = select_load_data(cache, base, getattr(args, 'no_sync', False))
-    usage = usage_snapshot(args)
+    usage = selection_usage(args)
     candidates = selection_context(apply_blocks(selection_candidates(data, channels, usage), usage, load_blocks(cache)), args)
-    history = delegation_history()
+    args.history_warnings = []
+    history = delegation_history(args.history_warnings)
     dominated = []
     executor = existing_executor(candidates, args, history, dominated)
     degraded = False
@@ -2127,7 +2273,7 @@ def select_agents(args, cache, base, channels):
         preference=args.prefer if args.executor else None, dominated=dominated,
         ignore_dominator_cli=executor['cli'] if executor else None)
     scan_warnings_list = maybe_scan(cache, channels, getattr(args, 'no_sync', False))
-    warnings = benchmark_warnings + scan_warnings_list + selection_warnings(args, executor, reviewer)
+    warnings = args.history_warnings + benchmark_warnings + scan_warnings_list + selection_warnings(args, executor, reviewer)
     if degraded:
         warnings.insert(0, 'ningún modelo de nivel serio (Fable/Astra/Opus/Argon/Neon) disponible: tarea compleja degradada a '
                         + executor['cli'] + ':' + executor['model'])
@@ -2162,7 +2308,7 @@ def selection_rejections(candidates, args, executor, reviewer, dominated=None):
     return rejected
 
 
-def render_selection(result):
+def render_selection(result, history_warnings=()):
     for label, key in [('Ejecutor', 'executor'), ('Revisor', 'reviewer')]:
         c = result[key]
         name = c['cli'] + ':' + c['model'] if c else 'ninguno (faltan datos/canal independiente)'
@@ -2174,7 +2320,7 @@ def render_selection(result):
     print('Motivo: ' + result['reason'])
     print('Historial: ' + str(result['history_entries']) + ' pares agente/modelo con resultados locales')
     for message in result['warnings']:
-        print('Aviso: ' + message)
+        print('Aviso: ' + message, file=sys.stderr if message in history_warnings else sys.stdout)
     print('Descartadas:')
     for row in result['rejected']:
         print('  ' + row['channel'] + ': ' + row['reason'])
@@ -2190,14 +2336,77 @@ def run_scan_command(args, cache, channels):
 def run_select_command(args, cache, base, channels):
     result = select_agents(args, cache, base, channels)
     if not args.json:
-        render_selection(result)
+        render_selection(result, getattr(args, 'history_warnings', ()))
     return result, result['data_date']
 
 
+def fallback_entry(value, channels):
+    cli, model = value.split(':', 1)
+    for entries in channels.values():
+        for entry in entries:
+            if '*' not in model and model_is_mapped(cli, model, {'entry': [entry]}):
+                return entry
+    raise delegations.Error(f'fallback {value}: destino fuera del mapa de canales', 3)
+
+
+def fallback_plan(args, entry, cache):
+    cli, model = args.fallback.split(':', 1)
+    candidate = dict(entry, **launch_target(cli, model))
+    try:
+        usage = selection_usage(args)
+    except (OSError, ValueError) as exc:
+        usage = {}
+        args.usage_error = str(exc)
+    candidate.update(model_quota_state(candidate, usage))
+    if entry.get('quota_note', '').startswith('Hypothesis:'):
+        candidate.update(quota_status='unknown', used_pct=None, quota_reason='cuota propia no medida')
+    apply_blocks([candidate], usage, load_blocks(cache))
+    if candidate['quota_status'] in ('blocked', 'exhausted'):
+        used = candidate['used_pct']
+        pct = f' {used:g}%' if used is not None else ''
+        raise delegations.Error(f'{args.fallback}: cuota{pct} {quota_block_reason(candidate)}', 5)
+    warnings = []
+    if candidate['quota_status'] == 'unknown':
+        warnings.append(f"{args.fallback}: cuota desconocida ({getattr(args, 'usage_error', '') or candidate['quota_reason']})")
+    local = detect_local_host()
+    here = args.host == local and (cli != 'cipher' or local == 'proxmox')
+    candidate['bin_path'] = installed_bin(candidate['bin']) if here else None
+    if not here:
+        warnings.append('host remoto: no se puede comprobar si el bin está instalado allí')
+    elif candidate['bin'] and not candidate['bin_path']:
+        warnings.append(f"host: {candidate['bin']} no está instalado aquí (fallback explícito)")
+    return delegations.compact(candidate), warnings
+
+
+def run_delegate_command(args, cache, base, channel_path):
+    entry = fallback_entry(args.fallback, load_channels(channel_path)) if getattr(args, 'fallback', None) else None
+    def select():
+        if args.task_class == 'trivial' and not (args.prefer or args.separable or args.executor):
+            selection_preflight(args)
+            warnings = []
+            return dict(direct=True, warnings=warnings, history_entries=len(delegation_history(warnings)))
+        return select_agents(args, cache, base, load_channels(channel_path))
+    result = delegations.execute(args, detect_local_host() or 'unknown', select, launch_target,
+                                 agent_name, Path(__file__).resolve(), lambda: fallback_plan(args, entry, cache))
+    if args.action == 'open' and result.get('executor'):
+        # Replayed request IDs may originate on another machine or predate bin_path.
+        local = detect_local_host()
+        for role in ('executor', 'reviewer'):
+            target = result.get(role)
+            if target:
+                here = result['host'] == local and (target.get('cli') != 'cipher' or local == 'proxmox')
+                result[role] = dict(target, bin_path=installed_bin(target.get('bin')) if here else None)
+        result['bin_path'] = result['executor']['bin_path']
+    if not args.json:
+        delegations.render(args, result)
+    return result, ''
+
+
 def execute(args, cache, base, channel_path):
-    if args.command in ('top', 'recommend') and not args.local:
-        if args.vram is not None or args.ram is not None or args.all_sizes:
-            raise Failure('--vram, --ram y --all-sizes requieren --local', 1)
+    if args.command == 'delegate':
+        return run_delegate_command(args, cache, base, channel_path)
+    if args.command in ('top', 'recommend') and not args.local and (args.vram is not None or args.ram is not None or args.all_sizes):
+        raise Failure('--vram, --ram y --all-sizes requieren --local', 1)
     if args.command == 'sync':
         result = sync(cache, base, args.force)
         return result, result.get('generatedAt', 'desconocida')
@@ -2253,10 +2462,12 @@ def main(argv=None):
     json_mode = '--json' in raw_args and not any(v in raw_args for v in ('-h', '--help'))
     date = 'desconocida'
     code = 0
-    command = None
+    command = 'delegate' if next((v for v in raw_args if v != '--json'), None) == 'delegate' else None
     try:
         args = parser().parse_args(raw_args)
         command = args.command
+        if command == 'delegate' and args.action == 'check':
+            return delegations.check_command(args)
         cache, base, channel_path = locations()
         result, date = execute(args, cache, base, channel_path)
         if args.json:
@@ -2270,14 +2481,28 @@ def main(argv=None):
             table(['campo', 'valor'], [(k, ', '.join(v) if isinstance(v, list) else v) for k, v in result.items()])
             if result['missingCount']:
                 print(f'Aviso: {result["missingCount"]} ids del mapa no existen en el dataset')
-    except Failure as exc:
-        print(f'bridge-models: {exc}', file=sys.stderr)
-        code = exc.code
+    except (Failure, delegations.Error) as exc:
+        code = 3 if command == 'delegate' and isinstance(exc, UsageError) else exc.code
+        if not json_mode:
+            for message in getattr(exc, 'warnings', []):
+                warning(message)
+        if command == 'delegate' and (json_mode or code == 5):
+            payload = dict(error=str(exc))
+            if getattr(exc, 'warnings', None):
+                payload['warnings'] = exc.warnings
+            if code == 5:
+                payload['selector'] = 'failed'
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(f'bridge-models: {exc}', file=sys.stderr)
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        print(f'bridge-models: error local: {exc}', file=sys.stderr)
+        if command == 'delegate' and json_mode:
+            print(json.dumps(dict(error=str(exc)), ensure_ascii=False))
+        else:
+            print(f'bridge-models: error local: {exc}', file=sys.stderr)
         code = 2
     finally:
-        if not json_mode or code:
+        if command != 'delegate' and (not json_mode or code):
             footer = ('Escaneo: ' + date) if command == 'scan' else attribution(date)
             print(footer, file=sys.stderr if code else sys.stdout)
     return code

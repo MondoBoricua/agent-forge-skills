@@ -464,6 +464,24 @@ Adapt it before trusting its answer:
   named in `BRIDGE_MODELS_LOG`; with no log the ranking uses quota, benchmark and cost only.
 - `select` prints a conditional plan and the command to run. It never launches an agent.
 
+### Delegation registry (`bridge-models delegate`)
+
+Selection history lives in an append-only delegation registry (`scripts/bridge_delegations.py`, wired into `scripts/bridge-models`) rather than per-repo log files, so `select` sees the same history regardless of `cwd`:
+
+```bash
+bridge-models --json delegate open --class intermediate --cwd "$PWD" --route headless --task "…"
+BRIDGE_DELEGATION_ID=<id> codex exec -m <model> …
+bridge-models delegate close <id> --result accepted [--reviewer-result approved] [--note "…"]
+bridge-models delegate check <id>   # hooks: 0 open · 1 closed · 6 unknown · 2 store read error
+bridge-models delegate list --open --json | show <id> | stats | amend <id> --result … --note "why"
+bridge-models delegate record --agent <a> --model <m> --result <r> --at <ISO> --request-id <stable>
+```
+
+- **Results and failure rate:** valid results are `accepted`, `second_pass`, `model_refusal`, `permission_block`, `technical_failure`, `premature_abandon`, `wrong_result`, and `cancelled`. Failures counted in the `(agent, model)` rate are `second_pass`, `model_refusal`, `premature_abandon`, and `wrong_result`. Excluded from the rate: `permission_block`, `technical_failure`, `cancelled`, open delegations, and `--route manual` records.
+- **Selector failure is never silent:** when no candidate qualifies, `select` / `delegate open` exits `5` and records a `select_failed` event. Re-run with `--prefer agent[:model] --reason "…"` (recorded as `override`) or `--fallback agent:model` (recorded as `fallback`; refused when blocked or `≥85%`).
+- **Exit codes:** `0` ok, `1` conflicting close (use `amend`), `2` local I/O error, `3` usage error, `5` selector failed, `6` unknown id.
+- **Store and sync:** append-only `events-<machine>.jsonl` files in `~/.local/state/agent-bridge/delegations` (`BRIDGE_DELEGATIONS_DIR` overrides; mode `0700`). Broken lines or files become warnings and are skipped so reads never block selection. Optional hub/spoke sync over SSH (`peers` / `hub` files in the store; disable with `--no-sync` or `BRIDGE_DELEGATIONS_NO_SYNC=1`).
+
 ## Quota inspection
 
 Use `scripts/agent-usage --json`, optionally `--only claude,codex` or `--no-cursor`, to inspect
@@ -494,6 +512,8 @@ a route. Do not infer a user's quota or prices from another installation's examp
 | Safety refusal | Stop and preserve reason; never change agents to evade it |
 | Possible false positive | Provisional classification and evidence; clarify scope or seek review |
 | Unknown | Diagnose and deliver partial evidence; no destructive automatic recovery |
+
+**Refusal by an executor: classify before rerouting.** Distinguish a safety/policy refusal (`model_refusal`: stop, preserve the reason, and never switch models to evade it), a sandbox or authorization block (`permission_block`: fix or confirm permissions without penalizing the model's failure rate), and a false positive or scope ambiguity (clarify scope or seek independent review before retrying).
 
 Do not end the coordinating turn with an authorized job uncollected unless the user asks.
 For external CLIs use a persistent shell session and bounded waits. Collection is bounded: read

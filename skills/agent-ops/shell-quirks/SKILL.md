@@ -4,7 +4,8 @@ description: >-
   Cross-shell and SSH command construction for zsh, fish, bash, Termux, and PowerShell 5.1.
   Use before ssh, scp, container exec, or Windows commands; on "no matches found",
   "bad substitution", "STDIN must be a terminal", or login failures over SSH.
-  Covers aliases, kitty, RemoteCommand, nested quoting, and safe script transport.
+  Covers aliases, kitty, RemoteCommand, nested quoting, safe script transport, and
+  Fish-style inline autosuggestions for interactive Bash.
 ---
 
 # Shell Quirks
@@ -44,6 +45,9 @@ as fzf may read `/dev/tty`, even when stdin is redirected from `/dev/null`.
 | `path` and `UID` variables | PATH changes unexpectedly or assignment fails | Use task-specific variable names; `path` is tied to PATH and `UID` is readonly. |
 | Unquoted list variable | One iteration rather than word splitting | Use arrays, explicit line splitting, or `${=TASK_LIST}` when intentional. |
 | Multiword command stored in a string | Whole string is treated as an executable name | Use a function or an array, e.g. `runner=(python3 -I); "${runner[@]}" script.py`. |
+| `$var:` followed by a letter (`scp x $h:file`, `"$h:tmp/f"`) | zsh applies parameter modifiers (`a A c e h l p P q Q r s t u w x &`), rewriting the path so `scp` copies locally and exits 0 | Use `"${h}:path"` or `"$h":path`, and verify the remote file exists before trusting exit 0. |
+| `rm` after `;` (`cmd1; rm file`) | `rm` still runs even when the preceding command failed | Put each `rm` in its own command or after `&&`, never after `;`. |
+| Case-only copy/rename on APFS (`cp a.mp4 A.mp4`) | Fails with `are identical` (exit 1) because APFS is case-insensitive | Rename through a temporary name (`mv a tmp && mv tmp A`) only when case really must change. |
 | `${v##*=}` on labels containing `=` | Removes too much | Use `${v#*=}` for the first delimiter or choose a distinct separator. |
 | `ls` replaced by `lsd` | BSD flags rejected; ANSI output breaks parsing | Use `/bin/ls` and inspect aliases. |
 | BSD grep filters remote output as binary | Empty filtered output despite remote execution | Use `grep -a`, filter remotely, or sanitize text deliberately; retain unfiltered evidence and exit status. |
@@ -91,6 +95,14 @@ Inside kitty, `ssh` and `scp` may invoke its interactive kitten. Use `/usr/bin/s
 `STDIN must be a terminal` can be a local wrapper failure rather than a dead host. The
 kitten's POSIX bootstrap can also fail in Windows shells with `'die' is not recognized`
 or an unfinished prompt. Exclude Windows aliases from interactive wrappers in every shell.
+
+On macOS, note two BSD tool differences:
+
+- **`mktemp`:** a positional template must end in `XXXXXX` (`mktemp ./probe.XXXXXX.wav`
+  uses the literal name), and `-t` treats its argument as a prefix and appends randomness.
+  Pass the format explicitly to the consuming tool instead of relying on a filename suffix.
+- **`xargs`:** `-d` is unsupported (`invalid option -- d`). Use `tr '\n' '\0' | xargs -0`
+  or `find … -print0 | xargs -0` for portable null-delimited input.
 
 ## SSH decision sequence
 
@@ -169,8 +181,12 @@ complex quoted programs.
 - Backslashes and nested quotes can be consumed by the sending shell. Prefer a `.ps1` file
   and `powershell -NoProfile -ExecutionPolicy Bypass -File <script>` over long inline programs.
 - Quote and escape remote paths containing brackets so scp and the local shell do not glob them.
-- A nested SSH hop launched from PowerShell can hang in some configurations. Diagnose with
-  a minimal `whoami` probe, and compare an explicit `cmd /c` invocation before expanding it.
+- In PowerShell, paths containing `[`, `]`, or `(` `)` fail in `Get-ChildItem`: pass `-LiteralPath '<path>'` in single quotes.
+- A nested SSH hop launched from PowerShell can hang waiting for stdin. Diagnose with
+  a minimal `ssh -n -o BatchMode=yes <host> whoami <NUL` probe, and wrap with `cmd /c "…"` from PowerShell.
+- On Windows OpenSSH key rejection, inspect the effective `AuthorizedKeysFile`, file owner, and
+  `icacls` permissions first. Back up ACLs before repairing; admin accounts use
+  `C:\ProgramData\ssh\administrators_authorized_keys` (restricted to `Administrators` and `SYSTEM`) by default.
 - Some console hosts freeze on long output under ConPTY. Redirect to a file and read bounded
   chunks; preserve the task identifier and log until termination is confirmed.
 - Installers may require the user's interactive session. An explicitly authorized scheduled
@@ -193,6 +209,9 @@ PYEOF
 
 Remote `command not found` may mean missing PATH entries or a missing executable. Measure
 with `command -v docker jq python3`; use an absolute path or an intentional login shell.
+Non-interactive `ssh host '<cmd>'` runs a plain `bash -c` and may skip `~/.bashrc` exports
+such as `~/.local/bin`; use `ssh host 'bash -lc "<cmd>"'` (when `~/.profile` sets `PATH`)
+or the full binary path before concluding a tool is missing.
 Termux can restrict network inspection such as `ip addr`. Keep greetings behind an interactive
 session guard so they do not corrupt scp or machine-readable output. GPU utilization inside a
 container may differ from the physical host; query the relevant host when diagnosing it.
@@ -257,3 +276,30 @@ feature is another option; inspect its documentation and current CLI before enab
 
 `grep -r` does not follow directory symlinks. For linked configuration trees use `grep -R`
 or `find -L` deliberately, and prove that an empty search actually covered its target.
+
+## Secrets in tool output and transcripts
+
+Tool output is recorded in session transcripts: a printed secret leaks even if it is not
+repeated in chat.
+
+- Never `cat`, `head`, `sed`, or `grep` (without `-c`/`-l`) `.env` or token files; even
+  `sed 's/=.*/=<x>/'` leaks a bare secret that has no `=`. Inspect shape with `wc -c`,
+  `awk '{print length}'`, `grep -c .`, or `cut -d= -f1`.
+- Filter raw device/API dumps (for example via `jq` field selection) and config files
+  (`grep -v -i -E 'key|token|secret|bearer'`) before printing. If a secret leaks, report
+  it without repeating the value and rotate it.
+
+## Telemetry opt-out trap
+
+Never export `DO_NOT_TRACK=1` or `DISABLE_TELEMETRY=1` globally if you use Claude Code:
+both disable feature-flag fetching (breaking `/restart`, synced skills/plugins, MCP
+skills, and subagent MCP tasks), and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` also
+disables auto-update and Remote Control. Pass `DISABLE_TELEMETRY=1` only as a
+per-command prefix for tools that require it.
+
+## Bash inline autosuggestions
+
+For Fish-style gray history suggestions while keeping Bash on Linux and servers, use
+[the ble.sh setup and rollback recipe](references/bash-autosuggestions.md). Keep it
+interactive-only, preserve existing startup and SSH behavior, and validate on each target
+host separately.

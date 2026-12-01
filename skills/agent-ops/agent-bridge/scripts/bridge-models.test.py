@@ -77,11 +77,20 @@ class BridgeModelsTests(unittest.TestCase):
                               BRIDGE_MODELS_BASE=bridge.DEFAULT_BASE,
                               BRIDGE_MODELS_CHANNELS=str(HERE / 'model-channels.json'),
                               BRIDGE_MODELS_LOCAL_HOST='mac',
+                              BRIDGE_DELEGATIONS_DIR=str(Path(self.temp.name) / 'registry'),
+                              BRIDGE_DELEGATIONS_NO_SYNC='1',
                               PREFIX='',
                               TERMUX_VERSION='')
         self.env.start()
         self.addCleanup(self.env.stop)
         os.environ.pop('OLLAMA_HOST', None)  # a developer's shell value must not override the config under test
+        sibling = patch.object(bridge, 'agent_usage_bin', side_effect=lambda: bridge.installed_bin('agent-usage'))
+        sibling.start()
+        self.addCleanup(sibling.stop)
+        self.real_agent_usage_bin = REAL_AGENT_USAGE_BIN
+        inventory = patch.object(bridge.shutil, 'which', side_effect=lambda name: '/local/' + name)
+        inventory.start()
+        self.addCleanup(inventory.stop)
         self.ssh_fix = patch.object(bridge, 'ssh_bin', return_value='/usr/bin/ssh')
         self.ssh_fix.start()
         self.addCleanup(self.ssh_fix.stop)
@@ -238,12 +247,12 @@ class BridgeModelsTests(unittest.TestCase):
         self.assertEqual(0, code, err)
         self.assertEqual('agy', json.loads(out)['executor']['agent'])
         # which() mocked: hosts without agent-usage on PATH (native Windows) must still exercise the local probe.
-        with patch.object(bridge.shutil, 'which', return_value='/local/agent-usage'), \
+        with patch.object(bridge.shutil, 'which', side_effect=lambda name: '/local/' + name), \
              patch.object(bridge.subprocess, 'run', return_value=type('Run', (), dict(returncode=0, stdout=raw))()) as run:
             self.assertEqual(0, self.run_cli('select', '--class', 'review')[0])
         cmd = run.call_args.args[0]
         self.assertEqual('--json', cmd[-1])
-        self.assertTrue(cmd[0].endswith('agent-usage') or cmd[0] == 'agent-usage')
+        self.assertEqual(['/local/bash', '/local/agent-usage', '--json'], cmd)
 
     def test_select_host_and_cost_rules_cannot_be_overridden(self):
         self.seed()
@@ -441,7 +450,13 @@ class BridgeModelsTests(unittest.TestCase):
             self.assertEqual(0, code, err)
             self.assertIsNone(json.loads(out)['reviewer'])
             self.assertEqual([bridge.ssh_bin(), '-o', 'RemoteCommand=none', '-o', 'ConnectTimeout=8',
-                              target, 'agent-usage --json'], run.call_args.args[0])
+                              target], run.call_args.args[0][:-1])
+            probe = run.call_args.args[0][-1]
+            if host == 'ally':
+                self.assertEqual('agent-usage --json', probe)
+            else:
+                self.assertIn('exec bash "$tool" --json', probe)
+                self.assertIn('falta agent-usage', probe)
 
     def test_detect_local_host_ssh_bin_and_local_quota(self):
         base = dict(PREFIX='', TERMUX_VERSION='', BRIDGE_MODELS_LOCAL_HOST='')
@@ -471,14 +486,14 @@ class BridgeModelsTests(unittest.TestCase):
                                              (False, 'C:/OpenSSH/ssh.exe', 'C:/OpenSSH/ssh.exe'),
                                              (False, None, 'ssh')]:
                 with patch.object(bridge.Path, 'is_file', return_value=is_file), \
-                     patch.object(bridge.shutil, 'which', return_value=which):
+                     patch.object(bridge.shutil, 'which', return_value=which), patch.object(bridge, 'bin_directories', return_value=[]):
                     self.assertEqual(expected, bridge.ssh_bin())
         finally:
             self.ssh_fix.start()
         with patch.dict(os.environ, dict(BRIDGE_MODELS_LOCAL_HOST='ally'), clear=False):
             with patch.object(bridge.platform, 'system', return_value='Windows'):
                 args = type('Args', (), dict(usage=None, host='ally'))()
-                with patch.object(bridge.shutil, 'which', return_value=None):
+                with patch.object(bridge.shutil, 'which', return_value=None), patch.object(bridge, 'bin_directories', return_value=[]):
                     err = io.StringIO()
                     with patch.object(bridge, 'warning', side_effect=lambda msg: print(msg, file=err)):
                         usage = bridge.usage_snapshot(args)
@@ -491,10 +506,10 @@ class BridgeModelsTests(unittest.TestCase):
         with patch.object(bridge.platform, 'system', return_value='Darwin'):
             with patch.dict(os.environ, mac_local, clear=False):
                 args = type('Args', (), dict(usage=None, host='mac'))()
-                with patch.object(bridge.shutil, 'which', return_value='/local/agent-usage'):
+                with patch.object(bridge.shutil, 'which', side_effect=lambda name: '/local/' + name):
                     with patch.object(bridge.subprocess, 'run', return_value=run_ok) as run:
                         bridge.usage_snapshot(args)
-                    self.assertEqual(['/local/agent-usage', '--json'], run.call_args.args[0])
+                    self.assertEqual(['/local/bash', '/local/agent-usage', '--json'], run.call_args.args[0])
         ally_remote = dict(BRIDGE_MODELS_LOCAL_HOST='ally',
                            BRIDGE_MODELS_MAC_SSH='mac-sh',
                            PREFIX='',
@@ -700,7 +715,8 @@ class BridgeModelsTests(unittest.TestCase):
             code, out, err = self.run_cli('select', '--class', 'review', '--host', 'omarchy', '--json')
         self.assertEqual(0, code, err)
         self.assertEqual([bridge.ssh_bin(), '-o', 'RemoteCommand=none', '-o', 'ConnectTimeout=8',
-                          'omarchy', 'agent-usage --json'], run.call_args.args[0])
+                          'omarchy'], run.call_args.args[0][:-1])
+        self.assertIn('exec bash "$tool" --json', run.call_args.args[0][-1])
 
     def test_omarchy_detection_from_os_release_keeps_other_hosts(self):
         base = dict(PREFIX='', TERMUX_VERSION='', BRIDGE_MODELS_LOCAL_HOST='')
@@ -2813,6 +2829,806 @@ class LocalTests(unittest.TestCase):
         help_text = bridge.parser()._subparsers._group_actions[0].choices['top'].format_help()
         for phrase in ['120 fichas HF', '40 búsquedas GGUF', '30 manifiestos']:
             self.assertIn(phrase, ' '.join(help_text.split()))
+
+
+class RegistryTests(unittest.TestCase):
+    setUp = BridgeModelsTests.setUp
+    seed = BridgeModelsTests.seed
+    run_cli = BridgeModelsTests.run_cli
+
+    @property
+    def store(self):
+        return bridge.delegations.Store()
+
+    def call(self, *args, code=0):
+        status, out, err = self.run_cli('--json', 'delegate', *args)
+        self.assertEqual(code, status, (args, out, err))
+        return json.loads(out)
+
+    def opening(self, *flags, code=0):
+        self.seed()
+        usage = Path(self.temp.name) / 'usage.txt'
+        usage.write_text(USAGE_TABLE)
+        return self.call('open', '--class', 'intermediate', '--usage', str(usage), '--no-sync', *flags, code=code)
+
+    def record(self, key, result, *flags):
+        return self.call('record', '--agent', 'codex', '--model', 'm', '--result', result, '--request-id', key,
+                         '--at', '2026-11-30T09:00:00-04:00', *flags)
+
+    def test_delegate_check_states(self):
+        key = self.opening()['delegation_id']
+        self.call('start', key, '--terminal', 'check-pane')
+        def check_state(key, state, expected):
+            before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns)
+                      for p in self.store.path.iterdir()}
+            with patch.object(bridge, 'select_agents', side_effect=AssertionError('quota')), \
+                 patch.object(bridge.delegations, 'maybe_sync', side_effect=AssertionError('sync')):
+                for flags in ((), ('--json',)):
+                    code, out, err = self.run_cli('delegate', 'check', key, *flags)
+                    self.assertEqual((expected, ''), (code, err))
+                    self.assertEqual(dict(delegation_id=key, state=state) if flags else '',
+                                     json.loads(out) if flags else out)
+            self.assertEqual(before, {p.name: (p.read_bytes(), p.stat().st_mtime_ns)
+                                      for p in self.store.path.iterdir()})
+        check_state(key, 'open', 0)
+        check_state('unknown-id', 'unknown', 6)
+        self.call('close', key, '--result', 'cancelled', '--no-sync')
+        self.call('amend', key, '--result', 'accepted', '--note', 'corrected', '--no-sync')
+        check_state(key, 'closed', 1)
+
+    def test_delegate_check_unreadable(self):
+        bad = self.store.path
+        bad.touch()
+        for flags in ((), ('--json',)):
+            code, out, err = self.run_cli('delegate', 'check', 'unknown-id', *flags)
+            self.assertEqual((2, ''), (code, out))
+            self.assertEqual(1, len(err.splitlines()))
+            self.assertIn(str(bad), err)
+        self.assertEqual(b'', bad.read_bytes())
+
+    def test_delegate_check_partial_history(self):
+        key = self.opening()['delegation_id']
+        own = next(iter(self.store.files().values()))
+        with own.open('ab') as stream:
+            stream.write(b'{broken}\n')
+        denied = self.store.path / 'events-any-ffffff.jsonl'
+        denied.touch(mode=0)
+        self.addCleanup(denied.chmod, 0o600)
+        code, out, err = self.run_cli('--json', 'delegate', 'check', key)
+        self.assertEqual(0, code)
+        self.assertEqual(dict(delegation_id=key, state='open'), json.loads(out))
+        self.assertIn(denied.name, err)
+        self.assertIn(own.name, err)
+        own.chmod(0)
+        self.addCleanup(own.chmod, 0o600)
+        code, out, err = self.run_cli('delegate', 'check', key)
+        self.assertEqual((2, '', 1), (code, out, len(err.splitlines())))
+
+    def test_open_request_id_mode_machine_and_override(self):
+        self.assertIn('--reason', self.opening('--prefer', 'codex', code=3)['error'])
+        opened = self.opening('--request-id', 'ticket', '--prefer', 'codex', '--reason', 'requested',
+                              '--coordinator', 'session', '--visible', '--route', 'launcher', '--task', 'unit test')
+        key = opened['delegation_id']
+        self.assertRegex(key, r'^d-\d{8}-mac-[0-9a-f]{6}-[0-9a-f]{8}$')
+        self.assertEqual({'BRIDGE_DELEGATION_ID': key}, opened['env'])
+        self.assertEqual(0o700, self.store.path.stat().st_mode & 0o777)
+        machine = (self.store.path / 'machine-id').read_text().strip()
+        self.assertIn(machine, key)
+        log = self.store.path / f'events-{machine}.jsonl'
+        before = log.read_bytes()
+        self.assertEqual(opened, self.opening('--request-id', 'ticket'))
+        self.assertEqual(before, log.read_bytes())
+        row = self.call('show', key)
+        self.assertEqual(dict(prefer='codex', reason='requested'), row['override'])
+        self.assertEqual(('override', 'launcher', 'session', True, 'unit test'), tuple(row[k] for k in
+                         ('selector', 'route', 'coordinator', 'visible', 'task')))
+        exe = opened['executor']
+        self.assertEqual(('codex', ['-m', exe['model']], 'medium', ['-c', 'model_reasoning_effort=medium']),
+                         (exe['bin'], exe['model_args'], exe['effort'], exe['effort_args']))
+
+    def test_store_with_git_ancestor(self):
+        (self.store.path.parent / '.git').mkdir()
+        opened = self.opening('--request-id', 'dotfiles-home')
+        key = opened['delegation_id']
+        self.assertIsNotNone(key)
+        self.call('close', key, '--result', 'accepted', '--no-sync')
+        self.assertEqual('accepted', self.call('show', key)['result'])
+        self.assertIn(key, self.store.snapshot())
+        with self.assertRaisesRegex(OSError, 'registro dentro de iCloud:'):
+            with bridge.delegations.Store(self.store.path.parent / 'iCloud Drive' / 'registry').locked():
+                pass
+
+    def test_terminal_close_review_conflict_and_amend(self):
+        key = self.opening()['delegation_id']
+        self.assertEqual([key], [r['id'] for r in self.call('list', '--open')['delegations']])
+        self.call('amend', key, '--result', 'accepted', '--note', 'early', code=1)
+        self.call('start', key, '--terminal', 'pane-7')
+        self.call('close', '--terminal', 'pane-7', '--result', 'wrong_result', '--by', 'panel',
+                  '--reviewer-result', 'changes_requested')
+        self.assertEqual(0, self.call('close', key, '--result', 'wrong_result')['added'])
+        self.assertIn('amend', self.call('close', key, '--result', 'accepted', code=1)['error'])
+        self.call('amend', key, '--result', 'accepted', '--note', 'verified')
+        self.call('review', key, '--result', 'approved', '--note', 'checked')
+        self.assertEqual([], self.call('list', '--open')['delegations'])
+        row = self.call('show', key)
+        self.assertEqual(['open', 'start', 'close', 'review', 'amend', 'review'], [e['event'] for e in row['events']])
+        self.assertEqual(('wrong_result', 'panel'), (row['events'][2]['result'], row['events'][2]['by']))
+        self.assertEqual('accepted', row['result'])
+        self.assertEqual(['changes_requested', 'approved'], [r['result'] for r in row['reviews']])
+        self.assertEqual(0.0, self.call('stats')['models'][0]['rate'])
+
+    def test_results_exclusions_and_idempotent_record(self):
+        for result in ('accepted', 'second_pass', 'model_refusal', 'premature_abandon', 'wrong_result',
+                       'permission_block', 'technical_failure', 'cancelled'):
+            self.assertEqual(2, self.record(result, result)['added'])
+            self.assertEqual(0, self.record(result, result)['added'])
+        self.record('manual', 'wrong_result', '--route', 'manual')
+        self.opening()
+        stats = self.call('stats')
+        self.assertEqual([dict(agent='codex', model='m', failure=4, success=1, rate=4/5)], stats['models'])
+        self.assertEqual(dict(permission_block=1, technical_failure=1, cancelled=1, open=1, manual=1), stats['excluded'])
+        self.assertEqual({('codex', 'm'): 4/5}, bridge.delegation_history())
+
+    def test_direct_shell_unknown_and_usage(self):
+        direct = self.call('open', '--class', 'trivial', '--no-sync')
+        self.assertTrue(direct['direct'])
+        self.assertIsNone(direct['executor'])
+        self.assertIsNone(direct['delegation_id'])
+        self.assertFalse(self.store.path.exists())
+        self.call('close', '--terminal', 'unknown', '--result', 'accepted', code=6)
+        self.call('show', 'unknown', code=6)
+        self.call('record', '--agent', 'a', code=3)
+        self.call('list', '--bogus', code=3)
+        self.call('open', '--class', 'intermediate', '--fallback', 'codex', code=3)
+        key = self.opening('--request-id', 'shell')['delegation_id']
+        for flags in ([], ['--shell']):
+            code, out, err = self.run_cli('delegate', 'open', '--class', 'intermediate', '--request-id', 'shell', *flags)
+            self.assertEqual(0, code, err)
+            lines = out.splitlines()
+            self.assertEqual('export BRIDGE_DELEGATION_ID=' + key, lines[-1])
+            self.assertEqual(bool(flags), len(lines) == 1)
+
+    def test_selection_errors_and_explicit_fallback(self):
+        self.store.path.mkdir()
+        with patch.object(bridge, 'select_agents', side_effect=RuntimeError('provider unavailable')):
+            self.assertEqual({'error': 'provider unavailable', 'selector': 'failed'}, self.opening(code=5))
+            opened = self.opening('--fallback', 'codex:gpt-6.2-sol')
+        self.assertEqual(('fallback', 'gpt-6.2-sol', 'codex'),
+                         (opened['selector'], opened['executor']['model'], opened['executor']['bin']))
+        row = self.call('show', opened['delegation_id'])
+        self.assertEqual(dict(target='codex:gpt-6.2-sol', error='provider unavailable'), row['fallback'])
+        file = next(iter(self.store.files().values()))
+        rows = [json.loads(line) for line in file.read_text().splitlines()]
+        self.assertEqual(['select_failed', 'select_failed', 'open'], [e['event'] for e in rows])
+        self.assertNotIn('id', rows[0])
+        with patch.object(bridge.shutil, 'which', return_value=None), patch.object(bridge, 'bin_directories', return_value=[]):
+            result = self.call('open', '--class', 'intermediate', '--no-sync', code=5)
+        self.assertIn('agent-usage no disponible', result['error'])
+
+    def test_host_detection_bin_filter_and_remote_warning(self):
+        with patch.dict(os.environ, BRIDGE_MODELS_LOCAL_HOST=''), patch.object(bridge.platform, 'system', return_value='Linux'), \
+                patch.object(bridge.Path, 'is_dir', autospec=True, side_effect=lambda p: str(p) == '/etc/pve'):
+            self.assertEqual('proxmox', bridge.detect_local_host())
+        with patch.dict(os.environ, BRIDGE_MODELS_LOCAL_HOST='proxmox'), patch.object(bridge, 'bin_directories', return_value=[]), \
+                patch.object(bridge.shutil, 'which', side_effect=lambda name: '/bin/claude' if name == 'claude' else None):
+            opened = self.opening()
+            self.assertEqual(('proxmox', 'claude'), (opened['host'], opened['executor']['bin']))
+            self.assertIsNone(opened['reviewer'])
+            result = self.call('open', '--class', 'intermediate', '--usage', str(Path(self.temp.name) / 'usage.txt'),
+                               '--prefer', 'codex', '--reason', 'test', '--no-sync', code=5)
+            self.assertIn('host: codex no está instalado aquí', result['error'])
+        with patch.object(bridge.shutil, 'which', return_value=None):
+            remote = self.opening('--host', 'fold')
+            self.assertTrue(any('host remoto' in w for w in remote['warnings']))
+            self.assertIsNotNone(remote['executor'])
+
+    def test_legacy_import_rates_hash_and_relative_logs(self):
+        folder = Path(self.temp.name) / 'data/logs'
+        folder.mkdir(parents=True)
+        log = folder / '2026-11-01.md'
+        lines = ['- Claude Code · m · 4m · ' + result + ' · x' for result in
+                 ('aceptado', '2º pase', 'descartado', 'escalado a otro')]
+        log.write_text('\n'.join(lines))
+        with contextlib.chdir(folder.parent.parent):
+            self.assertEqual({}, bridge.delegation_history())
+        self.assertEqual(4, self.call('import-legacy', str(folder), '--dry-run')['would_add'])
+        self.assertFalse(self.store.path.exists())
+        self.assertEqual(4, self.call('import-legacy', str(folder))['added'])
+        before = (self.store.path / 'events-legacy.jsonl').read_bytes()
+        log.write_text('heading\n' + '\n'.join(lines))
+        self.assertEqual(0, self.call('import-legacy', str(folder))['added'])
+        self.assertEqual(before, (self.store.path / 'events-legacy.jsonl').read_bytes())
+        self.assertEqual({('claude', 'm'): 0.75}, bridge.delegation_history())
+
+    def test_two_writers_sync_append_prefix_and_peer_failure(self):
+        reg = bridge.delegations
+        local = self.store
+        self.record('first', 'accepted')
+        peer = reg.Store(Path(self.temp.name) / 'peer')
+        with patch.dict(os.environ, BRIDGE_DELEGATIONS_DIR=str(peer.path), BRIDGE_MODELS_LOCAL_HOST='fold'):
+            peer_id = self.record('second', 'wrong_result')['delegation_id']
+        def transport(name):
+            if name == 'down':
+                raise OSError('unreachable')
+            return reg.FilePeer(peer)
+        self.assertEqual({}, reg.sync(local, ['up'], False, lambda _: self.fail('unexpected SSH'))['peers'])
+        (local.path / 'peers').write_text('down\nup\n')
+        for dry in (True, False):
+            result = reg.sync(local, ['down', 'up'], dry, transport)
+            self.assertEqual(['down: unreachable'], result['warnings'])
+            self.assertEqual((1, 1), tuple(len(result['peers']['up'][field]) for field in ('pulled', 'pushed')))
+            self.assertEqual(1 if dry else 2, len(peer.files()))
+        self.assertEqual(local.snapshot(), peer.snapshot())
+        self.call('amend', peer_id, '--result', 'accepted', '--note', 'checked')
+        result = reg.sync(local, ['up'], False, transport)
+        self.assertEqual(1, len(result['peers']['up']['pushed']))
+        self.assertEqual(local.snapshot(), peer.snapshot())
+        self.assertEqual({('codex', 'm'): 0.0}, reg.history(peer.snapshot()))
+        self.assertEqual({'pulled': [], 'pushed': []}, reg.sync(local, ['up'], False, transport)['peers']['up'])
+        with self.assertRaises(reg.Error) as ctx:
+            reg.sync(local, ['down'], False, transport)
+        self.assertEqual(2, ctx.exception.code)
+
+    def test_divergent_sync_preserves_both_logs(self):
+        reg = bridge.delegations
+        self.record('first', 'accepted')
+        local = self.store
+        (local.path / 'peers').write_text('up\n')
+        peer = reg.Store(Path(self.temp.name) / 'peer')
+        reg.sync(local, ['up'], transport=lambda _: reg.FilePeer(peer))
+        name, path = next(iter(local.files().items()))
+        original = path.read_bytes()
+        other = peer.path / name
+        for new in (b'cancelled', b'notvalid'):
+            modified = original.replace(b'accepted', new)
+            self.assertNotEqual(original, modified)
+            other.write_bytes(modified)  # simulate a divergent backup, including equal-length copies
+            with self.assertRaisesRegex(reg.Error, 'divergentes'):
+                reg.sync(local, ['up'], transport=lambda _: reg.FilePeer(peer))
+            self.assertEqual((original, modified), (path.read_bytes(), other.read_bytes()))
+
+    def test_argv_for_catalog_and_explicit_legacy_log_duplicates(self):
+        for entries in self.channels.values():
+            for entry in entries:
+                model = bridge.expand_model_ids(entry['id'])[0]
+                target = bridge.launch_target(entry['cli'], model)
+                self.assertTrue(target['bin'])
+                self.assertIsInstance(target['model_args'], list)
+                self.assertIsInstance(target['effort_args'], list)
+        self.assertEqual(bridge.launch_target('grok', 'base-medium')['effort_args'], ['--effort', 'medium'])
+        self.assertEqual(bridge.launch_target('cursor', 'm')['model_args'], ['--model', 'm'])
+        self.assertEqual(bridge.launch_target('zcode', 'm')['model_args'], [])
+        log = Path(self.temp.name) / 'repeated.md'
+        accepted = 'Codex · m · 1 · aceptado · x\n'
+        log.write_text(accepted * 2 + 'Codex · m · 1 · descartado · x\n')
+        with patch.dict(os.environ, BRIDGE_MODELS_LOG=str(log)):
+            self.assertEqual({('codex', 'm'): 1/3}, bridge.delegation_history())
+
+    def test_background_sync_throttle_opt_out_and_no_peers(self):
+        reg = bridge.delegations
+        args = type('Args', (), {'no_sync': False})()
+        self.record('seed', 'accepted')
+        with patch.dict(os.environ, BRIDGE_DELEGATIONS_NO_SYNC='0'), patch.object(bridge.subprocess, 'Popen') as popen:
+            reg.maybe_sync(self.store, args, HERE / 'bridge-models')
+            popen.assert_not_called()
+            (self.store.path / 'peers').write_text('fold\n')
+            args.no_sync = True
+            reg.maybe_sync(self.store, args, HERE / 'bridge-models')
+            popen.assert_not_called()
+            args.no_sync = False
+            for _ in range(2):
+                reg.maybe_sync(self.store, args, HERE / 'bridge-models')
+            popen.assert_called_once()
+            self.assertEqual(bridge.sys.executable, popen.call_args.args[0][0])
+            os.utime(self.store.path / 'last-sync-attempt', (0, 0))
+            reg.maybe_sync(self.store, args, HERE / 'bridge-models')
+            self.assertEqual(2, popen.call_count)
+
+    def test_record_stores_both_event_times_in_utc(self):
+        key = self.call('record', '--agent', 'a', '--model', 'm', '--result', 'accepted', '--request-id', 'utc',
+                        '--at', '2026-11-30T22:00:00.123456-04:00')['delegation_id']
+        self.assertTrue(key.startswith('d-20261201-'))
+        self.assertEqual(['2026-12-01T02:00:00.123456+00:00'] * 2,
+                         [e['ts'] for e in self.call('show', key)['events']])
+
+    def test_spoke_schedules_only_new_close_amend_review_and_record(self):
+        self.store.path.mkdir()
+        (self.store.path / 'hub').write_text('up\n')
+        self.seed()
+        usage = self.store.path.parent / 'usage.txt'
+        usage.write_text(USAGE_TABLE)
+        with patch.dict(os.environ, BRIDGE_DELEGATIONS_NO_SYNC='0'), patch.object(bridge.subprocess, 'Popen') as launch:
+            key = self.call('open', '--class', 'intermediate', '--usage', str(usage))['delegation_id']
+            self.call('start', key, '--terminal', 'pane')
+            launch.assert_not_called()
+            self.call('close', key, '--result', 'accepted', '--reviewer-result', 'approved')
+            self.call('close', key, '--result', 'accepted')
+            self.call('close', key, '--result', 'wrong_result', code=1)
+            launch.assert_called_once()
+            for arg in ('stdin', 'stdout', 'stderr'):
+                self.assertEqual(bridge.subprocess.DEVNULL, launch.call_args.kwargs[arg])
+            if os.name != 'nt':
+                self.assertTrue(launch.call_args.kwargs['start_new_session'])
+            self.call('amend', key, '--result', 'wrong_result', '--note', 'verified')
+            self.assertEqual(2, launch.call_count)
+            self.call('review', key, '--result', 'approved')
+            self.assertEqual(3, launch.call_count)
+            self.record('one-shot', 'accepted')
+            self.record('one-shot', 'accepted')
+            self.assertEqual(4, launch.call_count)
+
+    def test_spoke_auto_push_opt_out_by_flag_and_environment(self):
+        self.store.path.mkdir()
+        (self.store.path / 'hub').write_text('up\n')
+        with patch.object(bridge.subprocess, 'Popen') as launch:
+            for disabled, flags in [('0', ['--no-sync']), ('1', [])]:
+                with patch.dict(os.environ, BRIDGE_DELEGATIONS_NO_SYNC=disabled):
+                    key = self.opening()['delegation_id']
+                    self.call('close', key, '--result', 'accepted', *flags)
+                    self.call('amend', key, '--result', 'accepted', '--note', 'check', *flags)
+                    self.call('review', key, '--result', 'approved', *flags)
+                    self.record('opt-out-' + disabled, 'accepted', *flags)
+            launch.assert_not_called()
+            self.assertIsNone(self.call('sync', '--status')['last_attempt'])
+
+    def test_roles_and_status_do_not_contact_a_peer(self):
+        empty = dict(last_attempt=None, last_success=None, last_error=None)
+        self.assertEqual(dict(role='standalone', **empty), self.call('sync', '--status'))
+        self.assertFalse(self.store.path.exists())
+        self.store.path.mkdir()
+        (self.store.path / 'hub').write_text('up\n')
+        self.assertEqual(dict(role='spoke', **empty), self.call('sync', '--status'))
+        (self.store.path / 'peers').touch()
+        self.assertEqual(dict(role='hub', **empty), self.call('sync', '--status'))
+        with patch.dict(os.environ, BRIDGE_DELEGATIONS_NO_SYNC='0'), patch.object(bridge.subprocess, 'Popen') as launch:
+            key = self.record('one-shot', 'accepted')['delegation_id']
+            self.call('amend', key, '--result', 'accepted', '--note', 'check')
+            self.call('review', key, '--result', 'approved')
+            launch.assert_not_called()
+
+    def test_spoke_manual_push_only_own_file_and_rejects_divergence(self):
+        reg = bridge.delegations
+        store = self.store
+        self.record('one-shot', 'accepted')
+        name, own = next(iter(store.files().items()))
+        (store.path / 'hub').write_text('up\n')
+        (store.path / 'events-legacy.jsonl').touch()
+        remote = reg.Store(store.path.parent / 'up')
+        def transport(peer):
+            self.assertEqual('up', peer)
+            return reg.FilePeer(remote)
+        def push(dry=False):
+            return reg.sync(store, None, dry, transport)['peers']['up']
+        expected = dict(pulled=[], pushed=[name])
+        self.assertEqual(expected, push(True))
+        self.assertFalse(remote.path.exists())
+        self.assertIsNone(self.call('sync', '--status')['last_attempt'])
+        self.assertEqual(expected, push())
+        self.assertEqual([name], list(remote.files()))
+        original = own.read_bytes()
+        other = remote.path / name
+        self.assertEqual(original, other.read_bytes())
+        other.write_bytes(original + original)
+        self.assertEqual(dict(pulled=[], pushed=[]), push())
+        self.assertEqual(original, own.read_bytes())
+        success = self.call('sync', '--status')['last_success']
+        self.assertIsNotNone(success)
+        divergent = original.replace(b'accepted', b'notvalid')
+        other.write_bytes(divergent)
+        with self.assertRaisesRegex(reg.Error, 'divergentes'):
+            push()
+        status = self.call('sync', '--status')
+        self.assertIn('divergentes', status['last_error'])
+        self.assertEqual(success, status['last_success'])
+        self.assertEqual((original, divergent), (own.read_bytes(), other.read_bytes()))
+
+    def test_spoke_worker_launch_failure_does_not_change_cli_result(self):
+        key = self.opening()['delegation_id']
+        (self.store.path / 'hub').write_text('up\n')
+        with patch.dict(os.environ, BRIDGE_DELEGATIONS_NO_SYNC='0'), \
+                patch.object(bridge.subprocess, 'Popen', side_effect=OSError('cannot spawn')):
+            code, out, err = self.run_cli('delegate', 'close', key, '--result', 'accepted', '--json')
+        self.assertEqual((0, ''), (code, err))
+        self.assertEqual(dict(delegation_id=key, added=1), json.loads(out))
+        status = self.call('sync', '--status')
+        self.assertEqual('cannot spawn', status['last_error'])
+        self.assertIsNotNone(status['last_attempt'])
+        self.assertIsNone(status['last_success'])
+
+    def test_concurrent_status_keeps_newer_error_and_older_success(self):
+        reg = bridge.delegations
+        with patch.object(reg, 'timestamp', side_effect=['attempt-1', 'attempt-2', 'success-1']):
+            first = reg.update_sync_state(self.store)
+            second = reg.update_sync_state(self.store)
+            reg.update_sync_state(self.store, attempt=second, error='hub offline')
+            reg.update_sync_state(self.store, attempt=first, success=True)
+        self.assertEqual(dict(last_attempt=second, last_success='success-1', last_error='hub offline'),
+                         reg.read_sync_state(self.store))
+
+    def test_spoke_manual_failure_json_and_human_status(self):
+        key = self.record('one-shot', 'accepted')['delegation_id']
+        (self.store.path / 'hub').write_text('fake-peer\n')
+        with patch.object(bridge.delegations.SshPeer, 'merge', side_effect=OSError('hub offline')):
+            err = self.call('sync', code=2)['error']
+        self.assertIn('fake-peer: hub offline', err)
+        code, out, stderr = self.run_cli('delegate', 'sync', '--status')
+        self.assertEqual((0, ''), (code, stderr))
+        self.assertIn('Rol: spoke', out)
+        self.assertIn('Último error: ' + err, out)
+        self.assertEqual('accepted', self.call('show', key)['result'])
+
+
+REAL_WHICH = bridge.shutil.which
+REAL_AGENT_USAGE_BIN = bridge.agent_usage_bin
+
+
+class RoundThreeTests(unittest.TestCase):
+    setUp = BridgeModelsTests.setUp
+    seed = BridgeModelsTests.seed
+    run_cli = BridgeModelsTests.run_cli
+    store = RegistryTests.store
+    call = RegistryTests.call
+    opening = RegistryTests.opening
+    record = RegistryTests.record
+
+    def test_history_readers_and_append_after_torn_tail(self):
+        key = self.record('one', 'accepted')['delegation_id']
+        own = next(iter(self.store.files().values()))
+        original = own.read_bytes() + b'{broken}\n{"v":'
+        own.write_bytes(original)
+        stray = self.store.path / 'events-stray.jsonl'
+        stray.touch()
+        unread = self.store.path / 'events-any-ffffff.jsonl'
+        unread.touch(mode=0)
+        self.addCleanup(unread.chmod, 0o600)
+        self.seed()
+        select = ('select', '--class', 'intermediate', '--host', 'mac', '--no-sync',
+                  '--usage', str(FIXTURES / 'agy-usage-argon-available.json'))
+        for args in [select, ('delegate', 'list'), ('delegate', 'show', key), ('delegate', 'stats')]:
+            with self.subTest(args=args):
+                code, out, _ = self.run_cli('--json', *args)
+                self.assertEqual(0, code)
+                warnings = json.loads(out)['warnings']
+                for location in (own.name + ':3', own.name + ':4', stray.name, unread.name):
+                    self.assertTrue(any(location in w for w in warnings), warnings)
+                code, _, err = self.run_cli(*args)
+                self.assertEqual(0, code)
+                self.assertIn(own.name + ':3', err)
+        with patch.object(bridge, 'select_agents', side_effect=ValueError('offline')):
+            result = self.opening('--fallback', 'codex:gpt-6.2-sol')
+        self.assertEqual('fallback', result['selector'])
+        self.assertTrue(own.read_bytes().startswith(original + b'\n{'))
+        self.assertEqual(1, self.call('stats')['history_entries'])
+        self.assertIn(result['delegation_id'], self.store.snapshot())
+
+    def test_missing_relative_file_and_unreadable_directory(self):
+        directory = self.store.path
+        afile = directory.parent / 'file'
+        afile.touch()
+        denied = directory.parent / 'denied'
+        denied.mkdir(mode=0)
+        self.addCleanup(denied.chmod, 0o700)
+        self.seed()
+        for value in (str(directory), 'relative-store', str(afile), str(denied)):
+            with self.subTest(path=value), patch.dict(os.environ, BRIDGE_DELEGATIONS_DIR=value):
+                code, out, err = self.run_cli('--json', 'select', '--class', 'intermediate', '--no-sync',
+                    '--usage', str(FIXTURES / 'agy-usage-argon-available.json'))
+                self.assertEqual(0, code, err)
+                result = json.loads(out)
+                self.assertEqual(0, result['history_entries'])
+                self.assertEqual(1, sum(value in w for w in result['warnings']))
+                if value == str(directory):
+                    self.assertTrue(any('historial vacío' in w for w in result['warnings']))
+                if value == str(afile):
+                    with patch.object(bridge, 'select_agents', side_effect=ValueError('offline')):
+                        opened = self.opening('--fallback', 'codex:gpt-6.2-sol')
+                    self.assertEqual('fallback', opened['selector'])
+                    self.assertIsNone(opened['delegation_id'])
+
+    def test_schema_and_orphans(self):
+        key = self.record('one', 'accepted')['delegation_id']
+        path = next(iter(self.store.files().values()))
+        opening, closed = map(json.loads, path.read_bytes().splitlines())
+        orphan = key[:-8] + 'abcd1234'
+        invalid = [dict(opening, ts='2026-11-30T12:00:00'), dict(closed, result='x'),
+                   {k: v for k, v in closed.items() if k != 'result'}, dict(opening, event='other'),
+                   dict(opening, executor={'model': 'm'}), dict(opening, reviewer=[]),
+                   *[{k: v for k, v in opening.items() if k != field} for field in
+                     ('ts', 'machine', 'request_id', 'host', 'class', 'cwd', 'history_entries', 'selector', 'route')]]
+        orphans = [dict(closed, id=orphan, event=k, **fields) for k, fields in [
+            ('close', {}), ('amend', {'note': 'reason'}), ('review', {'result': 'approved', 'reviewer': None}),
+            ('start', {'terminal': 'pane'})]]
+        with path.open('ab') as f:
+            for row in invalid + orphans:
+                f.write(bridge.delegations.encode(row))
+        result = self.call('list')
+        self.assertEqual([key], [r['id'] for r in result['delegations']])
+        for n in range(3, 3 + len(invalid) + len(orphans)):
+            self.assertTrue(any(f'{path.name}:{n}:' in w for w in result['warnings']))
+        peer = bridge.delegations.FilePeer(bridge.delegations.Store(self.store.path.parent / 'remote'))
+        for row in invalid:
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, ':2:'):
+                peer.merge(path.name, bridge.delegations.encode(opening) + bridge.delegations.encode(row))
+            self.assertFalse((peer.store.path / path.name).exists())
+
+    def test_refuse_self_even_with_valid_prefix(self):
+        self.record('one', 'accepted')
+        path = next(iter(self.store.files().values()))
+        data = path.read_bytes()
+        with self.assertRaisesRegex(ValueError, path.name):
+            bridge.delegations.FilePeer(self.store).merge(path.name, data + data)
+        self.assertEqual(data, path.read_bytes())
+
+    def test_sync_state_corruption_and_durability(self):
+        self.store.path.mkdir()
+        state = self.store.path / 'sync-state.json'
+        for bad in (b'', b'{', b'[]'):
+            state.write_bytes(bad)
+            result = self.call('sync', '--status')
+            self.assertIsNone(result['last_attempt'])
+            self.assertIn(state.name, ' '.join(result['warnings']))
+            self.assertEqual(bad, state.read_bytes())
+        order = []
+        real_fsync, real_replace = os.fsync, os.replace
+
+        def flush(fd):
+            real_fsync(fd)
+            order.append('fsync')
+
+        def replace(src, dest):
+            order.append('rename')
+            real_replace(src, dest)
+
+        with patch.object(os, 'fsync', flush), patch.object(os, 'replace', replace):
+            bridge.delegations.update_sync_state(self.store)
+            self.assertEqual(['fsync', 'rename'], order[:2])
+        self.assertTrue(self.call('sync', '--status')['last_attempt'])
+
+    def test_quota_probe_minimal_path_sibling(self):
+        root = Path(self.temp.name)
+        scripts = root / 'scripts'
+        scripts.mkdir()
+        link = root / 'bridge-models'
+        real = scripts / 'bridge-models'
+        real.touch()
+        link.symlink_to(real)
+        extras = root / 'extra'
+        extras.mkdir()
+        helper = extras / 'quota-helper'
+        helper.write_text('#!/bin/sh\nprintf \'%s\\n\' \'{"codex": {"windows": [{"bucket": "codex", "used_pct": 12}]}}\'\n')
+        helper.chmod(0o700)
+        sibling = scripts / 'agent-usage'
+        sibling.write_text('#!/missing/env bash\nquota-helper\n')
+        sibling.chmod(0o700)
+        args = type('Args', (), dict(usage=None, host='mac'))()
+        self.subprocess_guard.stop()
+        self.popen_guard.stop()
+        try:
+            with patch.dict(os.environ, PATH='/usr/bin:/bin'), \
+                    patch.object(bridge, '__file__', str(link)), \
+                    patch.object(bridge, 'agent_usage_bin', self.real_agent_usage_bin), \
+                    patch.object(bridge, 'bin_directories', return_value=[extras]), \
+                    patch.object(bridge.shutil, 'which', wraps=REAL_WHICH):
+                self.assertEqual(12, bridge.usage_snapshot(args)['codex'][0]['used_pct'])
+                self.assertEqual('/usr/bin:/bin', os.environ['PATH'])
+                caller = root / 'caller'
+                caller.mkdir()
+                path_probe = caller / 'agent-usage'
+                extra_probe = extras / 'agent-usage'
+                for probe in (path_probe, extra_probe):
+                    probe.touch(mode=0o700)
+                with patch.dict(os.environ, PATH=str(caller) + ':/usr/bin:/bin'):
+                    self.assertEqual(str(sibling), bridge.agent_usage_bin())
+                    sibling.unlink()
+                    self.assertEqual(str(path_probe), bridge.agent_usage_bin())
+                    path_probe.unlink()
+                    self.assertEqual(str(extra_probe), bridge.agent_usage_bin())
+        finally:
+            self.subprocess_guard.start()
+            self.popen_guard.start()
+
+    def test_quota_missing_executable_reported(self):
+        raw = json.dumps({'codex': {'error': 'consulta fallida'},
+                          'cursor': {'error': 'consulta fallida'},
+                          'claude': {'windows': []}})
+        for rc in (0, 1):
+            args = type('Args', (), dict(usage=None, host='mac'))()
+            run = type('Run', (), dict(returncode=rc, stdout=raw, stderr=''))()
+            with patch.object(bridge, 'agent_usage_bin', return_value='/fake/agent-usage'), \
+                    patch.object(bridge, 'installed_bin', side_effect=lambda name: None if name in ('codex', 'cursor-agent') else '/fake/' + name), \
+                    patch.object(bridge.subprocess, 'run', return_value=run), \
+                    patch.dict(os.environ, AGENT_USAGE_CODEX_RAW='', AGENT_USAGE_CURSOR_RAW=''), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                bridge.usage_snapshot(args)
+                self.assertIn('codex: falta codex', args.usage_error)
+                self.assertIn('cursor: falta cursor-agent', args.usage_error)
+                self.assertIn(args.usage_error, err.getvalue())
+                self.assertNotIn('claude: falta', args.usage_error)
+
+    def test_binary_lookup_minimal_path(self):
+        root = Path(self.temp.name)
+        with patch.dict(os.environ, HOME=str(root), PATH='/absent', PREFIX=str(root / 'termux')), \
+                patch.object(bridge.shutil, 'which', wraps=REAL_WHICH):
+            dirs = list(bridge.bin_directories())
+            self.assertIn(Path('/opt/homebrew/bin'), dirs)
+            self.assertIn(Path('/usr/local/bin'), dirs)
+            for folder in (root / '.local/bin', root / 'termux/bin', root / '.local/share/mise/shims',
+                           root / '.local/share/mise/command-wrappers/bin', root / '.nvm/versions/node/v22.10.0/bin'):
+                folder.mkdir(parents=True)
+                exe = folder / 'round-three-exe'
+                exe.touch(mode=0o700)
+                self.assertEqual(str(exe), bridge.installed_bin(exe.name))
+                exe.unlink()
+            older = root / '.nvm/versions/node/v22.9.0/bin'
+            older.mkdir(parents=True)
+            for folder in (older, root / '.nvm/versions/node/v22.10.0/bin'):
+                (folder / 'unique').touch(mode=0o700)
+            self.assertEqual(str(root / '.nvm/versions/node/v22.10.0/bin/unique'), bridge.installed_bin('unique'))
+            exe = root / '.local/bin/codex'
+            exe.touch(mode=0o700)
+            result = self.opening('--prefer', 'codex', '--reason', 'test')
+            self.assertEqual(str(exe), result['executor']['bin_path'])
+            self.assertEqual(str(exe), result['bin_path'])
+            self.assertIsNone(self.opening('--host', 'fold')['bin_path'])
+
+    def test_fallback_membership_and_quota(self):
+        self.opening('--fallback', 'codex:unmapped', code=3)
+        with patch.object(bridge, 'select_agents', side_effect=RuntimeError('offline')):
+            usage = Path(self.temp.name) / 'usage.json'
+            for window in ({'used_pct': 85}, {'used_pct': 2, 'state': 'blocked'}, {}):
+                usage.write_text(json.dumps({'codex': {'windows': [dict(bucket='codex', **window)]}}))
+                result = self.call('open', '--class', 'intermediate', '--usage', str(usage), '--no-sync',
+                                   '--fallback', 'codex:gpt-6.2-sol', code=5 if window else 0)
+                if window:
+                    self.assertIn('cuota', result['error'])
+                else:
+                    self.assertIn('cuota desconocida', ' '.join(result['warnings']))
+                    raw = self.call('show', result['delegation_id'])['events'][0]
+                    self.assertIn('cuota desconocida', ' '.join(raw['warnings']))
+
+    def test_duplicate_legacy_across_days_and_retries(self):
+        logs = Path(self.temp.name) / 'logs'
+        logs.mkdir()
+        line = 'Codex · m · 4m · aceptado · x\n'
+        (logs / '2026-11-01.md').write_text(line * 2)
+        (logs / '2026-11-02.md').write_text(line)
+        self.assertEqual(3, self.call('import-legacy', str(logs))['added'])
+        with contextlib.chdir(logs.parent):
+            self.assertEqual(0, self.call('import-legacy', 'logs')['added'])
+
+    def test_partial_pull_recovers_when_open_arrives(self):
+        reg = bridge.delegations
+        hub = self.store
+        hub.path.mkdir()
+        peer = reg.Store(hub.path.parent / 'fold')
+        with patch.dict(os.environ, BRIDGE_DELEGATIONS_DIR=str(peer.path), BRIDGE_MODELS_LOCAL_HOST='omarchy'):
+            key = self.record('partial', 'accepted')['delegation_id']
+        source = next(iter(peer.files().values()))
+        opening, closed = map(json.loads, source.read_bytes().splitlines())
+        source.write_bytes(reg.encode(opening))
+        (peer.path / 'events-fold-bbbbbb.jsonl').write_bytes(reg.encode(dict(closed, machine='fold-bbbbbb')))
+
+        class Flaky(reg.FilePeer):
+            def read(self, name):
+                if name == source.name:
+                    raise OSError('SSH excedió el límite de 15 s')
+                return super().read(name)
+
+        result = reg.sync_hub(hub, ['fold'], False, lambda _: Flaky(peer))
+        self.assertEqual(['events-fold-bbbbbb.jsonl'], result['peers']['fold']['pulled'])
+        self.assertIn(source.name, ' '.join(result['warnings']))
+        self.assertEqual({}, hub.snapshot())
+        self.assertIn('falta evento open', ' '.join(hub.warnings))
+        retry = reg.sync_hub(hub, ['fold'], False, lambda _: reg.FilePeer(peer))
+        self.assertEqual([source.name], retry['peers']['fold']['pulled'])
+        self.assertEqual('accepted', self.call('show', key)['result'])
+
+    def test_peers_line_falls_back_to_alternate_host(self):
+        reg = bridge.delegations
+        hub = self.store
+        hub.path.mkdir()
+        peer = reg.Store(hub.path.parent / 'fold')
+        with patch.dict(os.environ, BRIDGE_DELEGATIONS_DIR=str(peer.path), BRIDGE_MODELS_LOCAL_HOST='fold'):
+            key = self.record('alternate', 'accepted')['delegation_id']
+        tried = []
+
+        def transport(host):
+            tried.append(host)
+            if host == 'fold':
+                raise OSError('Network is unreachable')
+            return reg.FilePeer(peer)
+
+        result = reg.sync_hub(hub, ['fold|fold-alt'], False, transport)
+        self.assertEqual(['fold', 'fold-alt'], tried)
+        self.assertEqual([], result['warnings'])
+        self.assertEqual('accepted', self.call('show', key)['result'])
+        with self.assertRaises(reg.Error) as raised:
+            reg.sync_hub(hub, ['fold|fold-alt'], False, lambda host: (_ for _ in ()).throw(OSError('down ' + host)))
+        self.assertIn('down fold-alt', str(raised.exception))
+
+    def test_divergence_is_per_file_both_directions(self):
+        reg = bridge.delegations
+        hub = self.store
+        self.record('send', 'accepted')
+        local_name = next(iter(hub.files()))
+        peer = reg.Store(hub.path.parent / 'peer')
+        with patch.dict(os.environ, BRIDGE_DELEGATIONS_DIR=str(peer.path), BRIDGE_MODELS_LOCAL_HOST='fold'):
+            self.record('fetch', 'accepted')
+        remote_name = next(iter(peer.files()))
+        name = 'events-legacy.jsonl'
+        common = dict(v=1, event='legacy', id='legacy-123456abcdef', date='2026-11-01', agent='a',
+                      model='m', result_raw='aceptado', source='log.md:1')
+        for replacement in ('n', 'longer', 'x'):
+            with self.subTest(replacement=replacement):
+                left = reg.encode(dict(common, model='original' if replacement == 'x' else 'm'))
+                right = reg.encode(dict(common, model=replacement))
+                (hub.path / name).write_bytes(left)
+                (peer.path / name).write_bytes(right)
+                result = reg.sync_hub(hub, ['peer'], False, lambda _: reg.FilePeer(peer))
+                self.assertIn('divergentes', ' '.join(result['warnings']))
+                self.assertEqual(dict(pulled=[remote_name], pushed=[local_name]), result['peers']['peer'])
+                self.assertEqual((left, right), ((hub.path / name).read_bytes(), (peer.path / name).read_bytes()))
+                (hub.path / remote_name).unlink()
+                (peer.path / local_name).unlink()
+
+    def test_invalid_events_never_reach_peer_merge(self):
+        reg = bridge.delegations
+        hub = self.store
+        self.record('one', 'accepted')
+        own = next(iter(hub.files().values()))
+        opening, closed = map(json.loads, own.read_bytes().splitlines())
+        own.write_bytes(reg.encode(opening) + reg.encode(dict(closed, result='unknown')))
+        peers = {name: reg.FilePeer(reg.Store(hub.path.parent / name)) for name in ('one', 'two')}
+        for peer in peers.values():
+            peer.merge = self.fail
+        with self.assertRaisesRegex(ValueError, f'{own.name}:2: result inválido'):
+            reg.peer_request(reg.FilePeer(hub), dict(op='read', name=own.name))
+        with self.assertRaisesRegex(reg.Error, f'{own.name}:2: result inválido'):
+            reg.sync_hub(hub, list(peers), False, peers.get)
+        for peer in peers.values():
+            self.assertFalse(peer.store.path.exists())
+
+    def test_stdin_fallback_enforces_local_and_provider_blocks(self):
+        self.seed()
+        target = 'codex:gpt-6.2-sol'
+        args = ('open', '--class', 'intermediate', '--no-sync', '--usage', '-', '--fallback', target)
+        def no_selection(*_):
+            raise ValueError('selector sin candidato')
+        for local in (False, True):
+            if local:
+                self.run_cli('block', target, '--until', '2027-01-01T00:00:00Z', '--reason', 'manual')
+            raw = json.dumps({'codex': {'windows': [dict(bucket='codex', used_pct=12 if local else 85)]}})
+            with patch.object(bridge.sys, 'stdin', io.StringIO(raw)), patch.object(bridge, 'existing_executor', no_selection):
+                result = self.call(*args, code=5)
+                self.assertIn('manual' if local else '85%', result['error'])
+
+    def test_previous_import_id_is_consumed_once(self):
+        import hashlib
+        reg = bridge.delegations
+        logs = Path(self.temp.name) / 'logs'
+        logs.mkdir()
+        cells = ['Codex', 'm', '4m', 'aceptado', 'x']
+        name = '2026-11-01.md'
+        (logs / name).write_text((' · '.join(cells) + '\n') * 2)
+        row, _ = reg.legacy_rows([logs / name], bridge.agent_name)
+        row['id'] = 'legacy-' + hashlib.sha256(reg.encode(cells)).hexdigest()[:12]
+        with self.store.locked():
+            self.store.append('legacy', [row])
+        self.assertEqual(1, self.call('import-legacy', str(logs))['added'])
+        self.assertEqual(0, self.call('import-legacy', str(logs))['added'])
+        self.assertEqual(2, self.call('stats')['models'][0]['success'])
+
+    def test_sync_help_documents_connections(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit):
+            bridge.parser().parse_args(['delegate', 'sync', '--help'])
+        self.assertIn('conexiones', out.getvalue())
+
+    def test_windows_missing_lock_fails_at_import(self):
+        import runpy
+        import sys
+        with patch.dict(sys.modules, msvcrt=None), patch.object(os, 'name', 'nt'):
+            with self.assertRaisesRegex(SystemExit, '^no soportado en Windows todavía$'):
+                runpy.run_path(str(HERE / 'bridge_delegations.py'))
 
 
 if __name__ == '__main__':

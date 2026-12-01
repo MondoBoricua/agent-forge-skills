@@ -76,26 +76,71 @@ Read [RULES.md](RULES.md), then install its marked block (from `<!-- agent-forge
 
 Create the file if it does not exist. Keep any existing project constraints and resolve conflicts deliberately. Rules are instructions; hooks are selective reminders and do not enforce compliance.
 
-## 3. Install Claude Code prompt hooks
+## 3. Install Claude Code hooks
 
 ```bash
 cp starter-kit/hooks/verify-first-nudge.sh ~/.claude/hooks/
 cp starter-kit/hooks/agent-delegate-nudge.sh ~/.claude/hooks/
 cp starter-kit/hooks/skill-find-nudge.sh ~/.claude/hooks/
-chmod +x ~/.claude/hooks/*-nudge.sh
+cp starter-kit/hooks/agent-skills-nudge.sh ~/.claude/hooks/
+cp starter-kit/hooks/zsh-preflight.sh ~/.claude/hooks/
+cp starter-kit/hooks/zsh-abort-detect.sh ~/.claude/hooks/
+chmod +x \
+  ~/.claude/hooks/verify-first-nudge.sh \
+  ~/.claude/hooks/agent-delegate-nudge.sh \
+  ~/.claude/hooks/skill-find-nudge.sh \
+  ~/.claude/hooks/agent-skills-nudge.sh \
+  ~/.claude/hooks/zsh-preflight.sh \
+  ~/.claude/hooks/zsh-abort-detect.sh
 ```
+
+The three `UserPromptSubmit` nudges and `agent-skills-nudge.sh` are reminders only (and `zsh-abort-detect.sh` only adds warning context after an aborted zsh subcommand). `zsh-preflight.sh` is the only hook that can deny a command, and it only checks when the Bash tool runs zsh:
+
+- **Shell detection & switch (`ZSH_PREFLIGHT=on|off|auto`)**: by default (`auto` or unset), `zsh-preflight.sh` only checks when the basename of `$SHELL` is `zsh`, and exits `0` with no output otherwise. To confirm which shell Claude Code's Bash tool runs, ask the agent to run `echo "$ZSH_VERSION"` (non-empty means zsh). Set `ZSH_PREFLIGHT=on` to always check, `off` to never check, or `auto` for the default `$SHELL` basename check.
+- **Known limit**: `zsh-preflight.sh` masks quoted heredocs, but a literal `; rm` or `$var:x` inside ordinary quotes is also denied. Adding `# zsh-preflight: allow` on the command lets it through.
 
 Merge the following `hooks` entry into `~/.claude/settings.json`. Preserve existing settings and hook arrays; do not replace the whole file, and skip an entry whose command is already present. The commands use `$HOME`, so there is no machine-specific absolute path.
 
 ```json
 {
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "bash \"$HOME/.claude/hooks/agent-skills-nudge.sh\"" }
+        ]
+      }
+    ],
     "UserPromptSubmit": [
       {
         "hooks": [
           { "type": "command", "command": "bash \"$HOME/.claude/hooks/verify-first-nudge.sh\"" },
           { "type": "command", "command": "bash \"$HOME/.claude/hooks/agent-delegate-nudge.sh\"" },
           { "type": "command", "command": "bash \"$HOME/.claude/hooks/skill-find-nudge.sh\"" }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "sh \"$HOME/.claude/hooks/zsh-preflight.sh\"" }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "sh \"$HOME/.claude/hooks/zsh-abort-detect.sh\"" }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "sh \"$HOME/.claude/hooks/zsh-abort-detect.sh\"" }
         ]
       }
     ]
@@ -140,9 +185,12 @@ skill-find "docker compose"
 printf '%s\n' '{"prompt":"Fix a broken configuration"}' | bash ~/.claude/hooks/verify-first-nudge.sh
 printf '%s\n' '{"prompt":"Implement a backend feature"}' | bash ~/.claude/hooks/agent-delegate-nudge.sh
 printf '%s\n' '{"prompt":"Build docker compose container deployment"}' | bash ~/.claude/hooks/skill-find-nudge.sh
+printf '%s\n' '{}' | bash ~/.claude/hooks/agent-skills-nudge.sh
+printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"scp x $h:tmp/f"}}' | sh ~/.claude/hooks/zsh-preflight.sh
+printf '%s\n' '{"hook_event_name":"PostToolUse","tool_input":{"command":"ls *.nope; echo ok"},"tool_response":{"stdout":"","stderr":"zsh:1: no matches found: *.nope\n"}}' | sh ~/.claude/hooks/zsh-abort-detect.sh
 ```
 
-The first command lists matching skills if installed. The next two should print JSON containing `hookSpecificOutput.additionalContext`. The last reminder is selective: it needs a matching reserve skill, at least two matched tokens and score 8; the highest scoring match must not already be active. With no suitable reserve guide it correctly prints nothing. For a deterministic probe, add a temporary reserve guide:
+The first command lists matching skills if installed. `verify-first-nudge.sh`, `agent-delegate-nudge.sh`, and `agent-skills-nudge.sh` print JSON containing `hookSpecificOutput.additionalContext` (`SessionStart` for `agent-skills-nudge.sh`). `zsh-preflight.sh` prints JSON with `hookSpecificOutput.permissionDecision == "deny"` when active (set `ZSH_PREFLIGHT=on` if testing from a non-zsh `$SHELL`, and it logs the rule id and command length, without command text, to `~/.claude/zsh-preflight.log`). `zsh-abort-detect.sh` prints JSON with `hookSpecificOutput.hookEventName == "PostToolUse"` and `additionalContext` (and appends a redacted audit line to `~/.claude/verify-first-audit.jsonl`). `ZSH_PREFLIGHT_LOG` and `VF_AUDIT_LOG` are log-path overrides meant for tests; `VF_AUDIT_FULL=1` is a sensitive opt-in that stores unredacted command excerpts instead of redacting secrets, URLs, IPs, MACs, and tokens. `skill-find-nudge.sh` is selective: it needs a matching reserve skill, at least two matched tokens and score 8; the highest scoring match must not already be active. With no suitable reserve guide it correctly prints nothing. For a deterministic probe, add a temporary reserve guide:
 
 ```bash
 mkdir -p ~/.agents/skills-library/starter-smoke-guide
@@ -173,4 +221,4 @@ Optional YAML check, run once for each installed `SKILL.md`:
 ruby -ryaml -e 'f=ARGV[0]; t=File.read(f).split(/^---\s*$/)[1]; h=YAML.safe_load(t); abort("bad #{f}") unless h["name"] && h["description"]; puts "ok #{f}"' ~/.agents/skills/verify-first/SKILL.md
 ```
 
-To uninstall reminders, remove only these three hook entries from settings and their corresponding scripts. Keep skills or rules if you still use them. The delegation hook alone supports `CLAUDE_NO_AGENT_SKILLS=1` or `~/.claude/agent-skills-off`; the other two hooks remain active.
+To uninstall hooks, remove these entries from `~/.claude/settings.json` (and `~/.codex/hooks.json` if configured) and delete their corresponding scripts in `~/.claude/hooks/`. Keep skills or rules if you still use them. `agent-delegate-nudge.sh` and `agent-skills-nudge.sh` support `CLAUDE_NO_AGENT_SKILLS=1` or `~/.claude/agent-skills-off`; the remaining hooks stay active unless removed from settings.

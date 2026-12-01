@@ -38,7 +38,7 @@ if I edited it and save the repo's next to it as model-channels.json.new. Skills
 that are not from this repo are not touched. Clone the repo into a
 temporary folder, read its README.md, and follow the "Agent Install Prompt"
 section exactly, then the "Agent Ops Starter Kit Install Prompt" section
-(skill-find command, operating rules, and the prompt hooks for Claude Code and
+(skill-find command, operating rules, and the hooks for Claude Code and
 Codex). Detect which agents I use (Claude Code, Codex, Cursor, OpenCode, Gemini
 CLI, Antigravity, ZCode) by checking their binaries and config folders, and
 install only for those. Install the marked rules block from starter-kit/RULES.md
@@ -75,7 +75,7 @@ agent-bridge/scripts/model-channels.json si lo edité y guarda el del repo al la
 como model-channels.json.new. Las skills que no son de este repo no se tocan. Clona el
 repo en una carpeta temporal, lee su README.md y sigue al pie de la letra la
 sección "Agent Install Prompt" y después la sección "Agent Ops Starter Kit
-Install Prompt" (comando skill-find, reglas de operación y los hooks de prompt
+Install Prompt" (comando skill-find, reglas de operación y los hooks
 para Claude Code y Codex). Detecta qué agentes uso (Claude Code, Codex, Cursor,
 OpenCode, Gemini CLI, Antigravity, ZCode) mirando sus binarios y carpetas de
 configuración, e instala solo para esos. Instala el bloque marcado de reglas de
@@ -142,7 +142,7 @@ and paste the prompt at its end to your agent.
 
 The optional [starter kit](starter-kit/README.md) ships the three operating
 rules behind these skills (verify, delegate, search for a skill) plus the
-Claude Code prompt hooks that remind an agent of them.
+Claude Code hooks (session/prompt reminders, zsh preflight, and zsh abort detection).
 
 ### Design Assets
 
@@ -332,10 +332,11 @@ report every command you ran with its output.
    Optionally symlink `bridge-whoami`, `bridge-verify`, `bridge-handoff`,
    `bridge-models`, `agent-usage` and `claude-auto` from
    `~/.agents/skills/agent-bridge/scripts/` the same way.
-5. If I use Claude Code: copy the three hooks from `starter-kit/hooks/` into
-   `~/.claude/hooks/` (replace one only when it differs), make them executable,
-   back up `~/.claude/settings.json`, and merge the `UserPromptSubmit` hooks
-   entry shown in starter-kit/README.md into it. Merge, never replace the file;
+5. If I use Claude Code: copy the hook scripts from `starter-kit/hooks/` (excluding
+   `*.test.sh`) into `~/.claude/hooks/` (replace one only when it differs), make
+   them executable, back up `~/.claude/settings.json`, and merge the hook entries
+   shown in starter-kit/README.md (`SessionStart`, `UserPromptSubmit`,
+   `PreToolUse`, `PostToolUse`, `PostToolUseFailure`) into it. Merge, never replace the file;
    keep every existing hook and setting, and skip an entry whose command is
    already present. If I use Codex CLI: also create or merge
    `~/.codex/hooks.json` with the same three commands under `UserPromptSubmit`
@@ -355,7 +356,7 @@ report every command you ran with its output.
    without markers, replace those sections with the marked block; otherwise
    append. Create missing files; back up a file before editing it. Adapt the
    paths only if my skills live somewhere else.
-7. Verify: run `skill-find "docker compose"`; pipe the three sample prompts from
+7. Verify: run `skill-find "docker compose"`; pipe the sample inputs from
    starter-kit/README.md section 4 through each hook and show the JSON they
    print. Run the Bridge test suites once, in the temporary clone
    (`skills/agent-ops/agent-bridge/scripts/`: `node --test ./*.test.mjs` and
@@ -684,6 +685,10 @@ starter-kit/
     verify-first-nudge.sh
     agent-delegate-nudge.sh
     skill-find-nudge.sh
+    agent-skills-nudge.sh
+    zsh-preflight.sh
+    zsh-preflight.test.sh
+    zsh-abort-detect.sh
 ```
 
 Keep each skill small. Add `references/`, `scripts/`, or `assets/` only when

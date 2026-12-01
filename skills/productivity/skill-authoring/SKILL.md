@@ -12,6 +12,20 @@ description: >
 Create skills that are small, reusable, easy to trigger, and safe to publish
 unless the user explicitly says they are private-only.
 
+## Where to create a skill
+
+Edit the canonical copy under `~/.agents/skills/<skill-name>/SKILL.md` and
+propagate changes to any tool-specific skill directories (such as
+`~/.claude/skills`) rather than editing inside a tool's mirror, where a sync
+can overwrite or miss local edits. Keep the folder name equal to the frontmatter
+`name`. Keep private skills (real paths, accounts, or client context) out of
+public repositories; publish only sanitized copies.
+
+> **Global rules vs. skills.** Skills can be shared from `~/.agents/skills` (or
+> copied per tool), whereas always-on rules that must fire without being named
+> require each agent's own global rules file (such as `CLAUDE.md`, `AGENTS.md`,
+> `GEMINI.md`, or `.cursor/rules/`).
+
 Match the user's language. If the conversation is mostly Spanish, respond in
 Spanish. If it is mostly English, respond in English. If the context is mixed,
 prefer the language used in the user's most recent request.
@@ -25,6 +39,8 @@ prefer the language used in the user's most recent request.
    main skill concise.
 5. Review for sensitive or environment-specific content before saving.
 6. Validate that the skill can be understood without private context.
+7. Propagate to any tool-specific directories and track new skill folders in
+   version control before pushing.
 
 ## Required Shape
 
@@ -69,6 +85,11 @@ under 1024 characters.
 - Do not add README, changelog, install notes, or process docs inside a skill
   unless the user explicitly asks.
 - Use examples only when they clarify behavior materially.
+- **Language:** Write the skill body in English. Keep non-English text only for
+  natural trigger phrases the user actually says (as quoted aliases in
+  `description`), literal messages or outputs, or target-audience copy. Put the
+  domain and essential triggers early in `description`. When extending an
+  existing skill, write new text in English.
 
 ## Public-Safety Review
 

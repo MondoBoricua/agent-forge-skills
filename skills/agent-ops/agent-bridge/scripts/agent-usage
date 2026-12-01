@@ -36,9 +36,12 @@ trap 'exit 143' TERM
 # Exit 75 = the access token stored on THIS machine has expired (or the server answers 401). The account is fine:
 # Claude Code renews the token the next time it is opened here. This script only reads it, never renews.
 EXPIRED_SESSION_RC=75
-claude_usage_from_keychain() {
-  local service=$1 creds token answer code
-  creds=$(security find-generic-password -s "$service" -w 2>/dev/null) || return 1
+# Exit 76 = the credential source this machine needs is missing or unsafe; the path goes in "$work/<agent>.missing".
+MISSING_PREREQ_RC=76
+# Sends the stored Claude Code credential JSON (argument 1) to the usage endpoint. The token only travels through
+# python stdin and curl's -H, as it always did; it is never written to a file, stdout or stderr.
+claude_usage_query() {
+  local creds=$1 token answer code
   token=$(printf '%s' "$creds" | python3 -I -c '
 import json,sys,time
 d=json.load(sys.stdin)["claudeAiOauth"]; e=d.get("expiresAt")
@@ -53,9 +56,32 @@ print(d["accessToken"])' 2>/dev/null)
   [[ "$code" == 2?? ]] || return 1
   printf '%s\n' "${answer%$'\n'*}"
 }
+claude_usage_from_keychain() {
+  local service=$1 creds
+  creds=$(security find-generic-password -s "$service" -w 2>/dev/null) || return 1
+  claude_usage_query "$creds"
+}
+# macOS keeps the credential in the Keychain; Linux and Termux keep the same JSON in <config dir>/.credentials.json.
+# AGENT_USAGE_FORCE_FILE_CREDS=1 (tests) takes the file route even where `security` exists.
+claude_uses_keychain() { [[ -z "${AGENT_USAGE_FORCE_FILE_CREDS:-}" ]] && command -v security >/dev/null 2>&1; }
+# Reads the credential file only when neither group nor others have any access to it (python3: stat flags differ
+# between GNU and BSD). Otherwise records the path as a missing prerequisite and returns 76.
+claude_usage_from_file() {
+  local agent=$1 file=$2/.credentials.json shown creds
+  shown=$file; [[ -n "${HOME:-}" && "$file" == "$HOME"/* ]] && shown="~${file#"$HOME"}"
+  if [[ ! -f "$file" ]]; then
+    printf '%s' "$shown" >"$work/$agent.missing" 2>/dev/null; return "$MISSING_PREREQ_RC"
+  fi
+  if ! python3 -I -c 'import os,sys; sys.exit(1 if os.stat(sys.argv[1]).st_mode & 0o077 else 0)' "$file" 2>/dev/null; then
+    printf '%s (permisos 600)' "$shown" >"$work/$agent.missing" 2>/dev/null; return "$MISSING_PREREQ_RC"
+  fi
+  creds=$(cat -- "$file" 2>/dev/null) || return 1
+  claude_usage_query "$creds"
+}
 claude() {
   if [[ -n "${AGENT_USAGE_CLAUDE_RAW:-}" ]]; then cat -- "$AGENT_USAGE_CLAUDE_RAW"; return; fi
-  claude_usage_from_keychain 'Claude Code-credentials'
+  if claude_uses_keychain; then claude_usage_from_keychain 'Claude Code-credentials'
+  else claude_usage_from_file claude "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; fi
 }
 codex() (
   if [[ -n "${AGENT_USAGE_CODEX_RAW:-}" ]]; then cat -- "$AGENT_USAGE_CODEX_RAW"; exit; fi
@@ -87,7 +113,16 @@ agy_query() (
   local dir child rc
   dir=$(mktemp -d "$work/agy-query.XXXXXX") || exit 1
   printf '#!/bin/sh\nexit 0\n' >"$dir/open" && cp "$dir/open" "$dir/xdg-open" && chmod +x "$dir/open" "$dir/xdg-open" || exit 1
-  PATH="$dir:$PATH" command agy --output-format text -p='/usage' </dev/null >"$dir/out" 2>"$dir/err" & child=$!
+  # Linux, inside ssh, login made on the desktop: agy would look for its file token and ask to log in
+  # (cli.log: "Using file-based token storage because SSH session detected"). Without the SSH_* variables
+  # it reads the keyring and answers /usage.
+  # Only the quota query runs this way; the credential is neither printed nor copied.
+  local -a unset_ssh=()
+  if [[ "$(uname -s)" != Darwin && -n "${SSH_CONNECTION:-}${SSH_TTY:-}${SSH_CLIENT:-}" \
+      && ! -f "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ]]; then
+    unset_ssh=(env -u SSH_TTY -u SSH_CONNECTION -u SSH_CLIENT)
+  fi
+  PATH="$dir:$PATH" command ${unset_ssh[@]+"${unset_ssh[@]}"} agy --output-format text -p='/usage' </dev/null >"$dir/out" 2>"$dir/err" & child=$!
   # agy must be gone before this returns: the caller deletes the no-op opener right after.
   stop() {
     local i
@@ -253,8 +288,8 @@ except Exception:
 ' "$1"
 }
 
-export -f claude codex cursor agy agy_query copilot opencode zai claude_usage_from_keychain
-export work EXPIRED_SESSION_RC
+export -f claude codex cursor agy agy_query copilot opencode zai claude_usage_from_keychain claude_usage_query claude_uses_keychain claude_usage_from_file
+export work EXPIRED_SESSION_RC MISSING_PREREQ_RC
 timed_query() {
   if command -v timeout >/dev/null 2>&1; then timeout "$2" bash -c "$1"
   elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$2" bash -c "$1"
@@ -276,8 +311,16 @@ run_agent() (
   wait "$watch" 2>/dev/null || :
   if [[ -e "$work/$a.timeout" ]] || ((rc == 124)); then
     printf '{"error":"tiempo agotado"}\n' >"$work/$a.json"
+  elif ((rc == EXPIRED_SESSION_RC)) && [[ "$a" == agy && -n "${SSH_CONNECTION:-}${SSH_TTY:-}" \
+      && "$(uname -s)" != Darwin && ! -f "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ]]; then
+    # On Linux inside an ssh session agy uses its file token
+    # store, and a login made on the desktop lives in the keyring, so "expired" would be a wrong cause.
+    printf '{"error":"sesión de agy no visible por ssh (está en el llavero del escritorio): mide desde una terminal local"}\n' >"$work/$a.json"
   elif ((rc == EXPIRED_SESSION_RC)); then
     printf '{"error":"sesión vencida en este equipo: abre %s una vez"}\n' "$a" >"$work/$a.json"
+  elif ((rc == MISSING_PREREQ_RC)); then
+    python3 -I -c 'import json,sys; print(json.dumps({"error":"falta "+sys.argv[1]},ensure_ascii=False))' \
+      "$(cat -- "$work/$a.missing" 2>/dev/null)" >"$work/$a.json"
   elif ((rc != 0)); then
     printf '{"error":"consulta fallida"}\n' >"$work/$a.json"
   else
