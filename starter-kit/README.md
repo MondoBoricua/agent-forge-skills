@@ -8,6 +8,8 @@ Install from the repository root (the folder containing `skills/` and `starter-k
 - Node 20 or newer for Bridge 2.0; Git for worktree verification. The Bridge test suite passes on Node 20–22; on Node 24 and newer one known filesystem-mock test fails (report it, do not fix it), which does not affect the commands themselves.
 - Bash for the hooks and shell entrypoints. tmux, SSH and each agent CLI are optional and only needed for their respective channels. `agent-usage` also calls provider tools and, for some providers, platform credential storage; inspect it before use.
 - Ruby is optional, used only for the YAML validation command below.
+- Sign in to every agent CLI you want the selector to use (Claude Code, Codex, Cursor, Antigravity, Copilot) before running `bridge-models select`. It only proposes agents whose quota `agent-usage` can read; an unread quota is reported as unknown, never as free, and that agent is offered only when you name it with `--prefer`.
+- macOS, Linux and Termux read quotas. On native Windows `agent-usage` (a bash script built for those systems) does not, so `bridge-models select` answers that the quota is unknown until you pass it with `--usage <file>`; the hooks also need a bash environment there.
 
 ## 1. Install skills and the search command
 

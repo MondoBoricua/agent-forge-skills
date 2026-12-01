@@ -299,6 +299,14 @@ Give this prompt to an AI coding agent (Claude Code, Codex, Cursor, OpenCode) to
 install the four Agent Ops skills together with the `skill-find` command, the
 operating rules and the Claude Code hooks, without further human intervention:
 
+Before you run it:
+
+- Sign in to each agent CLI you plan to delegate to (Claude Code, Codex, Cursor,
+  Antigravity, Copilot). The selector (`bridge-models select`) only proposes
+  agents whose quota it can read; an unread quota counts as unknown, not free.
+- Quota reading works on macOS, Linux and Termux. On native Windows it does not:
+  pass the quota yourself with `--usage <file>`.
+
 ```text
 Install the Agent Ops starter kit from
 https://github.com/MondoBoricua/agent-forge-skills on this machine. Read
